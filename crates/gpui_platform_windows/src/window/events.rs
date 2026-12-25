@@ -13,7 +13,7 @@ use windows::{
             Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider},
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
             WindowsAndMessaging::*,
         },
     },
@@ -189,6 +189,14 @@ impl WindowsWindowInner {
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
                 self.handle_touch(handle, wparam.loword().into())
+            }
+            WM_POINTERENTER => {
+                self.state.pen_left_at.set(None);
+                None
+            }
+            WM_POINTERLEAVE => {
+                self.handle_pen_leave(handle, wparam.loword().into());
+                None
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
@@ -484,13 +492,18 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
-        let was_hovered = self.state.hovered.get();
-        self.start_tracking_mouse(handle, TME_LEAVE);
-
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
         let scale_factor = self.state.scale_factor.get();
         let new_position = logical_point(x, y, scale_factor);
+        // Windows repeats the last position of a pen that is gone.
+        if self.state.pen_left_at.get() == Some(new_position) {
+            return Some(1);
+        }
+        self.state.pen_left_at.set(None);
+
+        let was_hovered = self.state.hovered.get();
+        self.start_tracking_mouse(handle, TME_LEAVE);
 
         let pressed_button = match MODIFIERKEYS_FLAGS(wparam.loword() as u32) {
             flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
@@ -541,9 +554,37 @@ impl WindowsWindowInner {
         {
             return Some(0);
         }
+        self.finish_mouse_exit(pressed_button);
+        Some(0)
+    }
+
+    /// Windows turns the moves of a pen into mouse messages, but it doesn't report that the mouse
+    /// left when the pen goes out of reach.
+    fn handle_pen_leave(&self, handle: HWND, id: u32) {
+        let mut info = POINTER_INFO::default();
+        // SAFETY: The current pointer message supplies the ID and the output lives through the call.
+        if unsafe { GetPointerInfo(id, &mut info) }.is_err()
+            || info.pointerType != PT_PEN
+            || info.pointerFlags.contains(POINTER_FLAG_INRANGE)
+        {
+            return;
+        }
+        let mut position = info.ptPixelLocation;
+        // SAFETY: The message belongs to the live HWND and the point is writable.
+        if unsafe { ScreenToClient(handle, &mut position) }.as_bool() {
+            self.state.pen_left_at.set(Some(logical_point(
+                position.x as f32,
+                position.y as f32,
+                self.state.scale_factor.get(),
+            )));
+        }
+        self.finish_mouse_exit(None);
+    }
+
+    fn finish_mouse_exit(&self, pressed_button: Option<MouseButton>) {
         // Crossing the frame can queue both client and non-client leaves.
         if self.state.mouse_exit_sent.replace(true) {
-            return Some(0);
+            return;
         }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
@@ -554,7 +595,7 @@ impl WindowsWindowInner {
         // Closing a window hides its HWND, which can report that the mouse left
         // before the queued destruction runs. GPUI has already removed the window.
         if !self.is_registered() {
-            return Some(0);
+            return;
         }
         let callbacks = &self.state.callbacks;
         callbacks
@@ -565,8 +606,6 @@ impl WindowsWindowInner {
             pressed_button,
             modifiers: current_modifiers(),
         }));
-
-        Some(0)
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

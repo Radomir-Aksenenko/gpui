@@ -193,6 +193,8 @@ struct WindowsWindowState {
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     mouse_exit_sent: Cell<bool>,
+    /// Where a pen went out of reach. The system cursor stays there, although nothing points at it.
+    pen_left_at: Cell<Option<Point<Pixels>>>,
     hovered: Cell<bool>,
     nc_button_pressed: Cell<bool>,
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
@@ -310,6 +312,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             mouse_exit_sent: Cell::new(false),
+            pen_left_at: Cell::new(None),
             hovered: Cell::new(hovered),
             nc_button_pressed: Cell::new(false),
             mouse_tracking: Cell::new(None),

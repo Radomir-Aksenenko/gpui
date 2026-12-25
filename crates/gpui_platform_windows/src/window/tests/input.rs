@@ -3225,3 +3225,131 @@ fn windows_touch_injected_fingers_pinch_and_do_not_click() -> Result<(), String>
     .and_then(|result| result)
     .map_err(|error| format!("{error:#}"))
 }
+
+#[test]
+#[ignore = "injects pen input into the interactive Windows desktop"]
+fn windows_pen_injected_out_of_reach_ends_the_hover() -> Result<(), String> {
+    use anyhow::Context as _;
+    use windows::Win32::UI::{
+        Controls::{
+            CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+            POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+        },
+        Input::Pointer::*,
+        WindowsAndMessaging::{PEN_FLAG_NONE, PEN_MASK_NONE, PT_PEN},
+    };
+
+    enum Seen {
+        Move(Point<Pixels>),
+        Exit,
+    }
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests().map_err(|error| error.to_string())?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            inner.show_window(SW_SHOW);
+            raise_for_touches(hwnd, &inner)?;
+            let (send, mut seen) = mpsc::unbounded();
+            inner.state.callbacks.input.set(Box::new(move |event| {
+                let _ = match event {
+                    PlatformInput::MouseMove(event) => {
+                        send.unbounded_send(Seen::Move(event.position))
+                    }
+                    PlatformInput::MouseExited(_) => send.unbounded_send(Seen::Exit),
+                    _ => Ok(()),
+                };
+                DispatchEventResult::default()
+            }));
+            let mut origin = POINT::default();
+            // SAFETY: The test owns the live window and origin is writable.
+            unsafe { ClientToScreen(hwnd, &mut origin).ok()? };
+            let injector = cx.background_executor().dedicated_executor();
+            // A pen comes near, moves and goes, twice at the same place.
+            for _ in 0..2 {
+                let (moved, mut moves) = mpsc::unbounded();
+                let pen = injector.spawn(async move {
+                    // SAFETY: This test injects one pen over its own visible window.
+                    let device =
+                        unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) }
+                            .context("create a pen")?
+                            .0 as usize;
+                    let inject = |flags, x| {
+                        let sample = POINTER_TYPE_INFO {
+                            r#type: PT_PEN,
+                            Anonymous: POINTER_TYPE_INFO_0 {
+                                penInfo: POINTER_PEN_INFO {
+                                    pointerInfo: POINTER_INFO {
+                                        pointerType: PT_PEN,
+                                        pointerFlags: flags,
+                                        ptPixelLocation: POINT {
+                                            x: origin.x + x,
+                                            y: origin.y + 170,
+                                        },
+                                        ..Default::default()
+                                    },
+                                    penFlags: PEN_FLAG_NONE,
+                                    penMask: PEN_MASK_NONE,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        let device = HSYNTHETICPOINTERDEVICE(device as _);
+                        // SAFETY: The device is live and the sample is initialized for a pen.
+                        unsafe { InjectSyntheticPointerInput(device, &[sample]) }
+                            .with_context(|| format!("inject {flags:?}"))
+                    };
+                    let near = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+                    let mut result = inject(near, 100).and_then(|()| inject(near, 140));
+                    if result.is_ok() {
+                        // The pen stays until the window has seen it, or the test has given up.
+                        let _ = moves.next().await;
+                        result = inject(POINTER_FLAG_UPDATE, 140);
+                    }
+                    // SAFETY: The device was created above and isn't used again.
+                    unsafe { DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE(device as _)) };
+                    result
+                });
+                let timeout = cx
+                    .background_executor()
+                    .timer(Duration::from_secs(10))
+                    .fuse();
+                futures::pin_mut!(timeout);
+                let mut before = Vec::new();
+                loop {
+                    let event = futures::select! {
+                        event = seen.next().fuse() => event.context("input stream closed")?,
+                        _ = timeout => anyhow::bail!("no exit after {before:?}"),
+                    };
+                    match event {
+                        Seen::Exit => break,
+                        Seen::Move(position) => {
+                            if position == point(px(140.), px(170.)) {
+                                let _ = moved.unbounded_send(());
+                            }
+                            before.push(position);
+                        }
+                    }
+                }
+                pen.await?;
+                anyhow::ensure!(!before.is_empty(), "the pen did not hover");
+                anyhow::ensure!(!inner.state.hovered.get(), "still hovered");
+            }
+
+            // Windows repeats the position of the cursor when something moves under it.
+            let position = LPARAM((170 << 16) | 140);
+            // SAFETY: The test owns this live window on its UI thread.
+            unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position)) };
+            anyhow::ensure!(!inner.state.hovered.get(), "a repeated position hovers");
+            // SAFETY: As above.
+            unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(LPARAM(position.0 + 1))) };
+            anyhow::ensure!(inner.state.hovered.get(), "the mouse does not hover");
+            Ok(())
+        },
+    )
+    .and_then(|result| result)
+    .map_err(|error| format!("{error:#}"))
+}
