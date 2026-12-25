@@ -1,9 +1,10 @@
 use anyhow::{Context as _, Result};
-use etagere::{AtlasAllocator, size2};
+use etagere::AtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point,
-    Size,
+    AtlasTextureKind, AtlasTextureList, AtlasTile, AtlasUpload, Bounds, DEFAULT_ATLAS_SIZE,
+    DevicePixels, INITIAL_NON_IMAGE_ATLAS_SIZE, MAX_PACKED_TILES_PER_TEXTURE, PlatformAtlas, Point,
+    Size, device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
 };
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
@@ -16,18 +17,6 @@ use std::{
 
 use crate::{DeviceErrorState, WgpuContext};
 
-const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(1024),
-    height: DevicePixels(1024),
-};
-
-const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(512),
-    height: DevicePixels(512),
-};
-
-const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
-const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 // Etagere folds gaps of this height or less into the last allocation on a vertical shelf.
 const ITEM_SPLIT_THRESHOLD: i32 = 8;
 const MAX_UPLOAD_BAND_BYTES: usize = 4 * 1024 * 1024;
@@ -50,10 +39,6 @@ const MAX_STAGED_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// frame is drawn.
 const SPARE_TEXTURE_FRAMES: u64 = 8;
 const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
-
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
-}
 
 fn allocator_options(vertical_shelves: bool) -> etagere::AllocatorOptions {
     etagere::AllocatorOptions {
@@ -82,17 +67,6 @@ fn page_of_whole_tiles(tile: Size<DevicePixels>) -> Size<DevicePixels> {
             height: whole(DEFAULT_ATLAS_SIZE.height, cell.height),
         }
     })
-}
-
-fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
-    size2(size.width.0, size.height.0)
-}
-
-fn etagere_point_to_device(point: etagere::Point) -> Point<DevicePixels> {
-    Point {
-        x: DevicePixels(point.x),
-        y: DevicePixels(point.y),
-    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -552,19 +526,8 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        let bytes_per_pixel = match kind {
-            AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => 4,
-        };
-        let required = (size.width.0 as usize)
-            .checked_mul(size.height.0 as usize)
-            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
-            .context("atlas tile size overflow")?;
-        anyhow::ensure!(
-            bytes.len() >= required,
-            "atlas tile needs {required} bytes, got {}",
-            bytes.len()
-        );
+        let upload = AtlasUpload::new(kind, size, bytes)?;
+        let required = upload.byte_count();
         let (tile, shelf_height) = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
@@ -582,7 +545,7 @@ impl AtlasBackend for WgpuAtlasTextures {
                 &mut rgba,
             );
         } else {
-            for (bounds, band) in upload_bands(tile.bounds, bytes_per_pixel, pixels) {
+            for (bounds, band) in upload_bands(tile.bounds, upload.bytes_per_pixel, pixels) {
                 self.upload_texture(tile.texture_id, bounds, bounds.size.height, band, &mut rgba);
             }
         }
@@ -696,7 +659,7 @@ impl WgpuAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_atlas_size(size);
         if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
@@ -2901,7 +2864,7 @@ mod tests {
             let padded_tile_bytes = height as usize * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
             let tiles_per_submit = MAX_STAGED_UPLOAD_BYTES / padded_tile_bytes;
 
-            if !is_dedicated_size(size) {
+            if !is_dedicated_atlas_size(size) {
                 // Отменённая полоса не должна приближать отправку следующей партии.
                 let key = AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(0),

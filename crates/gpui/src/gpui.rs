@@ -171,7 +171,12 @@ pub use assets::{
     ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
-pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
+pub use atlas::{
+    AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, AtlasUpload,
+    DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
+    MAX_PACKED_TILES_PER_TEXTURE, TileId, device_size_to_etagere, etagere_point_to_device,
+    is_dedicated_atlas_size,
+};
 pub use color::{
     Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
     green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,

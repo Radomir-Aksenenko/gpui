@@ -14,37 +14,22 @@ use windows::Win32::Graphics::{
 
 use gpui::{
     AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point,
-    Size,
+    AtlasTextureKind, AtlasTextureList, AtlasTile, AtlasUpload, Bounds, DEFAULT_ATLAS_SIZE,
+    DevicePixels, INITIAL_NON_IMAGE_ATLAS_SIZE, MAX_PACKED_TILES_PER_TEXTURE, PlatformAtlas, Size,
+    device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
 };
 
 use crate::directx_devices::max_texture_dimension;
 
-const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(1024),
-    height: DevicePixels(1024),
-};
-
-const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(512),
-    height: DevicePixels(512),
-};
-
-const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const INITIAL_GLYPH_ROWS: DevicePixels = DevicePixels(128);
 const IMAGE_ROW_BYTES: usize = 512 * 4;
-const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
-fn texture_format(kind: AtlasTextureKind) -> (DXGI_FORMAT, u8) {
+fn texture_format(kind: AtlasTextureKind) -> DXGI_FORMAT {
     match kind {
-        AtlasTextureKind::Monochrome => (DXGI_FORMAT_R8_UNORM, 1),
-        AtlasTextureKind::Polychrome => (DXGI_FORMAT_B8G8R8A8_UNORM, 4),
-        AtlasTextureKind::Subpixel => (DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+        AtlasTextureKind::Monochrome => DXGI_FORMAT_R8_UNORM,
+        AtlasTextureKind::Polychrome => DXGI_FORMAT_B8G8R8A8_UNORM,
+        AtlasTextureKind::Subpixel => DXGI_FORMAT_R8G8B8A8_UNORM,
     }
-}
-
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
 pub(crate) struct DirectXAtlas {
@@ -223,15 +208,8 @@ impl AtlasBackend for DirectXAtlasTextures {
     ) -> anyhow::Result<AtlasTile> {
         // `UpdateSubresource` trusts the size of the tile, so the driver would read past the end
         // of a shorter slice.
-        let (_, bytes_per_pixel) = texture_format(kind);
-        let required = (size.width.0.max(0) as usize)
-            .saturating_mul(size.height.0.max(0) as usize)
-            .saturating_mul(bytes_per_pixel as usize);
-        anyhow::ensure!(
-            bytes.len() >= required,
-            "atlas tile needs {required} bytes, got {}",
-            bytes.len()
-        );
+        let upload = AtlasUpload::new(kind, size, bytes)?;
+        let required = upload.byte_count();
         let tile = self.allocate(size, kind, is_image)?;
         if is_image
             && kind == AtlasTextureKind::Polychrome
@@ -254,7 +232,7 @@ impl AtlasBackend for DirectXAtlasTextures {
                 &self.device_context,
                 tile.bounds,
                 bytes,
-                size.width.to_bytes(bytes_per_pixel),
+                upload.bytes_per_row as u32,
             );
         }
         self.changes.add(tile.texture_id, tile.bounds);
@@ -294,8 +272,7 @@ impl AtlasBackend for DirectXAtlasTextures {
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.texture(texture_id).map_or(0, |texture| {
             let size = texture.backing.size;
-            let (_, bytes_per_pixel) = texture_format(texture_id.kind);
-            size.width.0 as usize * size.height.0 as usize * bytes_per_pixel as usize
+            size.width.0 as usize * size.height.0 as usize * texture_id.kind.bytes_per_pixel()
         })
     }
 }
@@ -372,7 +349,7 @@ impl DirectXAtlasTextures {
                 && size.height <= self.max_size.height,
             "invalid atlas tile size: {size:?}"
         );
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_atlas_size(size);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -506,7 +483,7 @@ impl AtlasBacking {
         kind: AtlasTextureKind,
         size: Size<DevicePixels>,
     ) -> anyhow::Result<Self> {
-        let (pixel_format, _) = texture_format(kind);
+        let pixel_format = texture_format(kind);
         let texture_desc = D3D11_TEXTURE2D_DESC {
             Width: size.width.0 as u32,
             Height: size.height.0 as u32,
@@ -584,8 +561,10 @@ impl DirectXAtlasTexture {
         bytes: &[u8],
         row_pitch: u32,
     ) {
-        let (_, bytes_per_pixel) = texture_format(self.id.kind);
-        let width = bounds.size.width.to_bytes(bytes_per_pixel);
+        let width = bounds
+            .size
+            .width
+            .to_bytes(self.id.kind.bytes_per_pixel() as u8);
         assert!(row_pitch >= width);
         assert!(
             bytes.len()
@@ -627,21 +606,10 @@ fn max_texture_size(device: &ID3D11Device) -> Size<DevicePixels> {
     Size::new(dimension, dimension)
 }
 
-fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
-    etagere::Size::new(size.width.into(), size.height.into())
-}
-
-fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
-    Point {
-        x: DevicePixels::from(value.x),
-        y: DevicePixels::from(value.y),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, RenderImageParams};
+    use gpui::{ImageId, Point, RenderImageParams};
     use std::borrow::Cow;
     use windows::Win32::{
         Foundation::HMODULE,

@@ -2554,10 +2554,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         };
         self.next_id += 1;
         let tile_id = self.next_id;
-        let bytes_per_pixel = match kind {
-            AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
-        };
+        let bytes_per_pixel = kind.bytes_per_pixel();
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)
             .saturating_mul(bytes_per_pixel);
