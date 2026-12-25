@@ -1,0 +1,1 @@
+`gpui`, `gpui_platform_windows`, and `gpui_renderer_wgpu` now share one emoji-presentation rule: ASCII digits, `#`, and `*` followed by U+FE0F are treated as emoji only in keycap sequences on Linux/wgpu, and ZWJ emoji sequences starting with a non-default-emoji character (such as heart on fire) are treated as emoji on Windows.

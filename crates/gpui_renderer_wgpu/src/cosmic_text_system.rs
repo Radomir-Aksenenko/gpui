@@ -25,7 +25,8 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    ShapedRun, SharedString, Size, TextRenderingMode, has_emoji_presentation, point, px, size,
+    starts_or_requests_emoji, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -49,7 +50,6 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
     zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Transform, Vector},
 };
-use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -2462,7 +2462,7 @@ impl CosmicTextSystemState {
     ) {
         let run_text = text.get(run_start..run_start + run.len);
         let run_text = run_text.unwrap_or_default();
-        if run_text.is_ascii() || !run_text.contains(asks_for_emoji) {
+        if run_text.is_ascii() || !run_text.contains(starts_or_requests_emoji) {
             return;
         }
         for (offset, grapheme) in run_text.grapheme_indices(true) {
@@ -3128,28 +3128,6 @@ impl CosmicTextSystemState {
 /// Whether a font family is named after emoji, such as Noto Color Emoji, Twemoji and OpenMoji.
 fn is_emoji_family(family: &str) -> bool {
     family.contains("moji") || family.contains("Moji")
-}
-
-/// Whether `grapheme` is shown as an emoji rather than as text:
-/// <https://www.unicode.org/reports/tr51/#Presentation_Style>.
-fn has_emoji_presentation(grapheme: &str) -> bool {
-    grapheme.contains(asks_for_emoji) && !grapheme.contains('\u{fe0e}')
-}
-
-/// Whether `character` is an emoji by default, or U+FE0F, which turns others into one.
-fn asks_for_emoji(character: char) -> bool {
-    match character {
-        '\u{fe0f}' => true,
-        // No emoji by default comes before U+231A, so most text needs no lookup.
-        '\u{231a}'.. => matches!(
-            character.emoji_status(),
-            EmojiStatus::EmojiPresentation
-                | EmojiStatus::EmojiPresentationAndModifierBase
-                | EmojiStatus::EmojiPresentationAndEmojiComponent
-                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-        ),
-        _ => false,
-    }
 }
 
 fn span_metadata(font_id: FontId, right_to_left: bool) -> usize {
@@ -4666,24 +4644,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn emoji_presentation_depends_on_the_whole_grapheme() {
-        for text in [
-            "😀",
-            "🇯🇵",
-            "👩\u{200d}💻",
-            "☹\u{fe0f}",
-            "1\u{fe0f}\u{20e3}",
-            "☝🏽",
-            "❤\u{200d}🔥",
-        ] {
-            assert!(has_emoji_presentation(text), "{text}");
-        }
-        for text in ["a", "字", "1", "©", "™", "☹", "❤", "😀\u{fe0e}"] {
-            assert!(!has_emoji_presentation(text), "{text}");
-        }
     }
 
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
