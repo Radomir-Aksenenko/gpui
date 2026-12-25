@@ -37,11 +37,13 @@ const MAX_BINDINGS: usize = 31;
 /// And this many sampler slots.
 const MAX_SAMPLERS: usize = 16;
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 128 << 20;
+const POOL_BYTES: u64 = 32 << 20;
 /// How many frames of a scene renderer a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
-/// How many [`EffectRenderer::encode`] calls a temporary texture survives without being used.
-const IDLE_ENCODES: u64 = 64;
+/// How many [`EffectRenderer::encode`] command buffers a temporary texture survives without being used.
+const IDLE_ENCODES: u64 = 4;
+/// Fallback cap on consecutive encodes sharing the same command buffer pointer (e.g. recycled addresses).
+const MAX_SAME_COMMAND_BUFFER_ENCODES: u64 = 64;
 
 /// GPU objects for backdrop effects, reused across frames.
 #[derive(Default)]
@@ -166,6 +168,40 @@ impl Run<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct TextureLifetime {
+    clear: Option<usize>,
+    last: usize,
+}
+
+fn texture_lifetimes(textures: &[EffectTexture], steps: &[EffectStep]) -> Vec<TextureLifetime> {
+    if textures.len() < 2 || steps.len() < 2 {
+        return Vec::new();
+    }
+    let mut lives = vec![TextureLifetime::default(); textures.len()];
+    for (step_index, step) in steps.iter().enumerate().rev() {
+        if let EffectTarget::Texture { index, mip: 0 } = step.target()
+            && textures[index].mip_levels == 1
+        {
+            let life = &mut lives[index];
+            life.last = life.last.max(step_index);
+            life.clear = matches!(
+                step,
+                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
+            )
+            .then_some(step_index);
+        }
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
+                let life = &mut lives[index];
+                life.last = life.last.max(step_index);
+                life.clear = None;
+            }
+        }
+    }
+    lives
+}
+
 /// Splits items that follow each other into groups in which none reads what an earlier one draws.
 pub(super) fn groups<T>(items: &[T], reads: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &[T]> {
     let mut rest = items;
@@ -199,6 +235,8 @@ pub(super) fn groups<T>(items: &[T], reads: impl Fn(&T, &T) -> bool) -> impl Ite
 pub struct EffectRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     effects: Effects,
+    last_command_buffer: usize,
+    same_command_buffer_encodes: u64,
 }
 
 impl EffectRenderer {
@@ -210,6 +248,8 @@ impl EffectRenderer {
                 used: Some(Vec::new()),
                 ..Default::default()
             },
+            last_command_buffer: 0,
+            same_command_buffer_encodes: 0,
         }
     }
 
@@ -285,6 +325,8 @@ impl EffectRenderer {
                 used: Some(Vec::new()),
                 ..Default::default()
             };
+            self.last_command_buffer = 0;
+            self.same_command_buffer_encodes = 0;
         }
 
         let job = Job {
@@ -293,7 +335,17 @@ impl EffectRenderer {
                 bounds: effect.bounds,
             },
         };
-        self.effects.begin_frame_keeping(IDLE_ENCODES);
+        let command_buffer_addr = std::ptr::from_ref(command_buffer) as *const () as usize;
+        let is_new_command_buffer = command_buffer_addr != self.last_command_buffer
+            || self.same_command_buffer_encodes >= MAX_SAME_COMMAND_BUFFER_ENCODES;
+        if is_new_command_buffer {
+            self.last_command_buffer = command_buffer_addr;
+            self.same_command_buffer_encodes = 1;
+            self.effects.begin_frame_keeping(IDLE_ENCODES);
+        } else {
+            self.same_command_buffer_encodes += 1;
+            self.effects.release_dead_images();
+        }
         // Fail before anything is encoded if the effect can't run.
         let result = self
             .effects
@@ -427,13 +479,18 @@ impl Effects {
 
     /// Drops the textures unused for longest, down to [`POOL_BYTES`], keeping those of the latest run.
     fn trim(&mut self) {
+        self.trim_for(0);
+    }
+
+    /// Drops the oldest unused textures before allocating `incoming` bytes so peak memory stays within [`POOL_BYTES`].
+    fn trim_for(&mut self, incoming: u64) {
         let mut bytes: u64 = self.pool.iter().map(|pooled| pooled.key.bytes()).sum();
-        while bytes > POOL_BYTES {
+        while bytes.saturating_add(incoming) > POOL_BYTES {
             let oldest = self
                 .pool
                 .iter()
                 .enumerate()
-                .filter(|(_, pooled)| pooled.last_run != self.run)
+                .filter(|(_, pooled)| !pooled.in_use && pooled.last_run != self.run)
                 .min_by_key(|(_, pooled)| pooled.last_run);
             let Some((index, _)) = oldest else {
                 break;
@@ -483,7 +540,7 @@ impl Effects {
         for job in group {
             runs.push(Run {
                 job: *job,
-                textures: self.allocate(device, &job.effect.textures)?,
+                textures: self.allocate(device, &job.effect.textures, &job.effect.steps)?,
                 next: 0,
                 stale: snapshot.as_ref().map(|_| job.effect.bounds),
             });
@@ -511,6 +568,7 @@ impl Effects {
         let index = match free {
             Some(index) => index,
             None => {
+                self.trim_for(key.bytes());
                 self.pool.push(PooledTexture {
                     key,
                     texture: create()?,
@@ -534,15 +592,26 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         descriptions: &[EffectTexture],
+        steps: &[EffectStep],
     ) -> Result<Vec<Texture>> {
-        descriptions
-            .iter()
-            .map(|description| {
-                self.acquire(PoolKey::Intermediate(*description), || {
-                    new_effect_texture(device, description)
-                })
-            })
-            .collect()
+        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let mut textures = Vec::with_capacity(descriptions.len());
+        for (slot, description) in descriptions.iter().enumerate() {
+            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
+                && let Some(previous) =
+                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                        life.clear.is_some() && life.last < first && descriptions[i] == *description
+                    })
+            {
+                lifetimes[previous].clear = None;
+                textures.push(textures[previous].clone());
+                continue;
+            }
+            textures.push(self.acquire(PoolKey::Intermediate(*description), || {
+                new_effect_texture(device, description)
+            })?);
+        }
+        Ok(textures)
     }
 
     /// Builds the pipelines and images that `steps` need.
@@ -708,13 +777,19 @@ impl Effects {
                 )?;
                 let texture = new_effect_texture(device, description)?;
                 // Textures that the effect being prepared already holds stay taken.
-                let taken: Vec<_> = self.pool.iter().map(|pooled| pooled.in_use).collect();
-                let textures = self.allocate(device, textures)?;
+                let taken: Vec<usize> = self
+                    .pool
+                    .iter()
+                    .filter(|pooled| pooled.in_use)
+                    .map(|pooled| Retained::as_ptr(&pooled.texture) as *const () as usize)
+                    .collect();
+                let textures = self.allocate(device, textures, steps)?;
                 let result = steps.iter().try_for_each(|step| {
                     self.run_image_step(device, command_buffer, step, &textures, &texture)
                 });
-                for (index, pooled) in self.pool.iter_mut().enumerate() {
-                    pooled.in_use = taken.get(index).copied().unwrap_or(false);
+                for pooled in &mut self.pool {
+                    let ptr = Retained::as_ptr(&pooled.texture) as *const () as usize;
+                    pooled.in_use = taken.contains(&ptr);
                 }
                 result?;
                 texture
@@ -2126,6 +2201,85 @@ mod tests {
         let damaged = renderer.read_headless_image()?;
         let full = renderer.render_scene_to_image(&scene(gpui::blue()), size)?;
         assert!(damaged == full);
+        Ok(())
+    }
+
+    #[test]
+    fn same_command_buffer_encodes_share_a_frame() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let effect = |side: u32| {
+            let mut effect = test_effects::channel_rotation(AREA, SIZE);
+            effect.textures.push(EffectTexture {
+                size: [side, side],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            });
+            effect
+        };
+        let command_buffer = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        for side in [32, 40, 48, 56, 64, 72] {
+            encoder.encode(&effect(side), &frame, &command_buffer)?;
+        }
+        command_buffer.commit();
+        // The rotation's texture plus all six sizes survive within one command buffer.
+        assert_eq!(encoder.pooled().0, 7);
+
+        for _ in 0..=IDLE_ENCODES {
+            let cb = renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")?;
+            encoder.encode(&effect(32), &frame, &cb)?;
+            cb.commit();
+        }
+        assert_eq!(encoder.pooled().0, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn finished_textures_are_reused_within_an_effect() -> Result<()> {
+        let mut effect = test_effects::inversion(AREA, SIZE);
+        let mut draw = effect.steps.pop().context("missing draw step")?;
+        for index in 0..4 {
+            effect.textures.push(EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            });
+            let mut offscreen = draw.clone();
+            let EffectStep::Draw { target, area, .. } = &mut offscreen else {
+                unreachable!()
+            };
+            *target = EffectTarget::Texture { index, mip: 0 };
+            *area = None;
+            effect.steps.push(offscreen);
+            let EffectStep::Draw { bindings, .. } = &mut draw else {
+                unreachable!()
+            };
+            bindings[1] = EffectBinding::Texture(index);
+        }
+        effect.steps.push(draw);
+        let lives = texture_lifetimes(&effect.textures, &effect.steps);
+        assert_eq!(lives[0].clear, Some(0));
+        assert_eq!(lives[0].last, 1);
+        assert_eq!(lives[2].clear, Some(2));
+        assert_eq!(lives[3].clear, Some(3));
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let cb = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        encoder.encode(&effect, &frame, &cb)?;
+        cb.commit();
+        // Slots 2 and 3 reuse slots 0 and 1, so only 2 intermediate textures are pooled.
+        assert_eq!(encoder.pooled().0, 2);
         Ok(())
     }
 }
