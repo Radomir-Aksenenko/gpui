@@ -1005,26 +1005,6 @@ impl WgpuRendererCore {
             capacity,
         )
     }
-
-    fn create_pipelines(
-        device: &wgpu::Device,
-        shared: &SharedPipelines,
-        surface_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-        depth_format: wgpu::TextureFormat,
-        dual_source_blending: bool,
-        uses_texture_instance_data: bool,
-    ) -> WgpuPipelines {
-        WgpuPipelines::new(
-            device,
-            shared,
-            surface_format,
-            alpha_mode,
-            depth_format,
-            dual_source_blending,
-            uses_texture_instance_data,
-        )
-    }
 }
 
 impl WgpuPipelines {
@@ -1965,7 +1945,7 @@ impl WgpuRendererCore {
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
+        let pipelines = WgpuPipelines::new(
             &device,
             context.pipelines(),
             target_format,
@@ -2130,7 +2110,7 @@ impl WgpuRendererCore {
         depth_format: wgpu::TextureFormat,
     ) {
         self.target_format = surface_format;
-        self.resources.pipelines = Self::create_pipelines(
+        self.resources.pipelines = WgpuPipelines::new(
             &self.resources.device,
             &self.resources.pipelines.shared,
             surface_format,
@@ -2550,26 +2530,15 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
                         let range = instance_bindings.quad_instance_range(range);
-                        if range.is_empty() {
-                            continue;
-                        }
-                        self.draw_instances_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            None,
                             &instance_bindings.quads,
-                            self.resources()
-                                .pipelines
-                                .quads
-                                .as_ref()
-                                .expect("quads pipeline compiled"),
+                            |p| p.quads.as_ref().expect("quads pipeline compiled"),
                             &scene.quads[instance_bindings.quad_range.clone()],
                             range,
                             damage_rect,
-                            |quad| {
-                                damage_intersects_clipped(
-                                    damage_rect,
-                                    quad.bounds,
-                                    &quad.content_mask,
-                                )
-                            },
+                            |q| (q.bounds, &q.content_mask),
                             &mut pass,
                         );
                     }
@@ -2579,26 +2548,15 @@ impl WgpuRendererCore {
                             &scene.shadows,
                             range,
                         );
-                        if range.is_empty() {
-                            continue;
-                        }
-                        self.draw_instances_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            None,
                             &instance_bindings.shadows,
-                            self.resources()
-                                .pipelines
-                                .shadows
-                                .as_ref()
-                                .expect("shadows pipeline compiled"),
+                            |p| p.shadows.as_ref().expect("shadows pipeline compiled"),
                             items,
                             range,
                             instance_damage,
-                            |shadow| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    shadow.bounds,
-                                    &shadow.content_mask,
-                                )
-                            },
+                            |s| (s.bounds, &s.content_mask),
                             &mut pass,
                         );
                     }
@@ -2645,26 +2603,15 @@ impl WgpuRendererCore {
                             &scene.underlines,
                             range,
                         );
-                        if range.is_empty() {
-                            continue;
-                        }
-                        self.draw_instances_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            None,
                             &instance_bindings.underlines,
-                            self.resources()
-                                .pipelines
-                                .underlines
-                                .as_ref()
-                                .expect("underlines pipeline compiled"),
+                            |p| p.underlines.as_ref().expect("underlines pipeline compiled"),
                             items,
                             range,
                             instance_damage,
-                            |underline| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    underline.bounds,
-                                    &underline.content_mask,
-                                )
-                            },
+                            |u| (u.bounds, &u.content_mask),
                             &mut pass,
                         );
                     }
@@ -2673,92 +2620,64 @@ impl WgpuRendererCore {
                             .instance_scratch
                             .monochrome_sprites
                             .slice_and_range(compacted, &scene.monochrome_sprites, range);
-                        if range.is_empty() {
-                            continue;
-                        }
-                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
-                        self.draw_sprites_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            Some((&self.atlas, texture_id)),
                             &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            self.resources()
-                                .pipelines
-                                .mono_sprites
-                                .as_ref()
-                                .expect("mono_sprites pipeline compiled"),
+                            |p| {
+                                p.mono_sprites
+                                    .as_ref()
+                                    .expect("mono_sprites pipeline compiled")
+                            },
                             items,
                             range,
                             instance_damage,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    sprite.transformation.transform_bounds(sprite.bounds),
-                                    &sprite.content_mask,
-                                )
-                            },
+                            |s| (s.transformation.transform_bounds(s.bounds), &s.content_mask),
                             &mut pass,
-                        )?;
+                        );
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                         let (items, range) = self
                             .instance_scratch
                             .subpixel_sprites
                             .slice_and_range(compacted, &scene.subpixel_sprites, range);
-                        if range.is_empty() {
-                            continue;
-                        }
-                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
-                        let resources = self.resources();
-                        self.draw_sprites_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            Some((&self.atlas, texture_id)),
                             &instance_bindings.subpixel_sprites,
-                            texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .or(resources.pipelines.mono_sprites.as_ref())
-                                .expect("subpixel or monochrome sprite pipeline compiled"),
+                            |p| {
+                                p.subpixel_sprites
+                                    .as_ref()
+                                    .or(p.mono_sprites.as_ref())
+                                    .expect("subpixel or monochrome sprite pipeline compiled")
+                            },
                             items,
                             range,
                             instance_damage,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    sprite.transformation.transform_bounds(sprite.bounds),
-                                    &sprite.content_mask,
-                                )
-                            },
+                            |s| (s.transformation.transform_bounds(s.bounds), &s.content_mask),
                             &mut pass,
-                        )?;
+                        );
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                         let (items, range) = self
                             .instance_scratch
                             .polychrome_sprites
                             .slice_and_range(compacted, &scene.polychrome_sprites, range);
-                        if range.is_empty() {
-                            continue;
-                        }
-                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
-                        self.draw_sprites_visible(
+                        Self::draw_instances_visible(
+                            &mut self.resources,
+                            Some((&self.atlas, texture_id)),
                             &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            self.resources()
-                                .pipelines
-                                .poly_sprites
-                                .as_ref()
-                                .expect("poly_sprites pipeline compiled"),
+                            |p| {
+                                p.poly_sprites
+                                    .as_ref()
+                                    .expect("poly_sprites pipeline compiled")
+                            },
                             items,
                             range,
                             instance_damage,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    sprite.bounds,
-                                    &sprite.content_mask,
-                                )
-                            },
+                            |s| (s.bounds, &s.content_mask),
                             &mut pass,
-                        )?;
+                        );
                     }
                     PrimitiveBatch::Customs(range) => {
                         for run in scene.customs[range]
@@ -3107,64 +3026,59 @@ impl WgpuRendererCore {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_instances_visible<T>(
-        &self,
+        resources: &mut WgpuResources,
+        atlas: Option<(&WgpuAtlas, AtlasTextureId)>,
         instances: &InstanceBinding,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: fn(&WgpuPipelines) -> &wgpu::RenderPipeline,
         items: &[T],
         range: Range<usize>,
         damage: Option<DamageRect>,
-        is_visible: impl FnMut(&T) -> bool,
+        mut bounds: impl FnMut(&T) -> (Bounds<ScaledPixels>, &gpui::ContentMask<ScaledPixels>),
         pass: &mut wgpu::RenderPass<'_>,
     ) {
-        let mut bound = false;
-        for_each_visible_run(items, range, damage, is_visible, |run| {
-            if !bound {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, instances.bind_group.as_ref(), &[]);
-                bound = true;
+        if range.is_empty() {
+            return;
+        }
+        let texture = match atlas {
+            Some((atlas, id)) => {
+                Self::prepare_sprite_texture(resources, atlas, id);
+                match resources.atlas_texture_bind_groups.get(&id) {
+                    Some(texture) => Some(texture),
+                    // The atlas has released this texture; the batch belongs to a stale
+                    // paint that will be replaced once its view re-renders.
+                    None => return,
+                }
             }
-            let range = instance_range(run);
-            pass.draw(
-                0..4,
-                instances.first_instance + range.start..instances.first_instance + range.end,
-            );
-        });
-    }
-
-    fn draw_sprites_visible<T>(
-        &self,
-        sprite_instances: &InstanceBinding,
-        texture_id: AtlasTextureId,
-        pipeline: &wgpu::RenderPipeline,
-        items: &[T],
-        range: Range<usize>,
-        damage: Option<DamageRect>,
-        is_visible: impl FnMut(&T) -> bool,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) -> Result<()> {
-        let resources = self.resources();
-        // The atlas has released this texture; the batch belongs to a stale
-        // paint that will be replaced once its view re-renders.
-        let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
-            return Ok(());
+            None => None,
         };
+        let pipeline = pipeline(&resources.pipelines);
         let mut bound = false;
-        for_each_visible_run(items, range, damage, is_visible, |run| {
-            if !bound {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, sprite_instances.bind_group.as_ref(), &[]);
-                pass.set_bind_group(2, &texture.bind_group, &[]);
-                bound = true;
-            }
-            let range = instance_range(run);
-            pass.draw(
-                0..4,
-                sprite_instances.first_instance + range.start
-                    ..sprite_instances.first_instance + range.end,
-            );
-        });
-        Ok(())
+        for_each_visible_run(
+            items,
+            range,
+            damage,
+            |item| {
+                let (rect, mask) = bounds(item);
+                damage_intersects_clipped(damage, rect, mask)
+            },
+            |run| {
+                if !bound {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(1, instances.bind_group.as_ref(), &[]);
+                    if let Some(texture) = texture {
+                        pass.set_bind_group(2, &texture.bind_group, &[]);
+                    }
+                    bound = true;
+                }
+                let range = instance_range(run);
+                pass.draw(
+                    0..4,
+                    instances.first_instance + range.start..instances.first_instance + range.end,
+                );
+            },
+        );
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
@@ -7821,18 +7735,15 @@ fn fs_main() -> @location(0) vec4<f32> {
                     0.0,
                     1.0,
                 );
-                self.core.draw_instances_visible(
+                WgpuRendererCore::draw_instances_visible(
+                    &mut self.core.resources,
+                    None,
                     &instance_bindings.quads,
-                    self.core
-                        .resources()
-                        .pipelines
-                        .quads
-                        .as_ref()
-                        .expect("quads pipeline compiled"),
+                    |p| p.quads.as_ref().expect("quads pipeline compiled"),
                     &scene.quads,
                     0..count,
                     None,
-                    |_| true,
+                    |q| (q.bounds, &q.content_mask),
                     &mut pass,
                 );
                 end_scene_pass(pass, &mut queries);
