@@ -564,6 +564,15 @@ pub fn effect_texture_aliases(
     aliases
 }
 
+/// Returns whether any step in `steps` reads the frame before a step overwrites the frame without
+/// reading it first.
+pub fn effect_steps_read_frame_before_write(steps: &[EffectStep]) -> bool {
+    steps
+        .iter()
+        .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
+        .any(EffectStep::reads_frame)
+}
+
 /// Effects for the tests of renderers.
 #[cfg(any(
     test,
@@ -951,5 +960,44 @@ mod tests {
             aliases(&textures, &keeps_pixels),
             [None, None, None, Some(0), None]
         );
+    }
+
+    #[test]
+    fn effect_steps_read_frame_before_write_stops_at_non_reading_frame_draw() {
+        let shader = EffectShader {
+            label: "test",
+            source: "",
+            half_source: None,
+        };
+        let step = |target: EffectTarget, reads_frame: bool| EffectStep::Draw {
+            shader,
+            vertex: "v",
+            fragment: "f",
+            bindings: if reads_frame {
+                vec![EffectBinding::Frame]
+            } else {
+                Vec::new()
+            },
+            target,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: None,
+        };
+
+        assert!(!effect_steps_read_frame_before_write(&[]));
+        assert!(!effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Texture { index: 0, mip: 0 }, false),
+            step(EffectTarget::Frame, false),
+            step(EffectTarget::Frame, true),
+        ]));
+        assert!(effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Texture { index: 0, mip: 0 }, false),
+            step(EffectTarget::Texture { index: 1, mip: 0 }, true),
+            step(EffectTarget::Frame, false),
+        ]));
+        assert!(effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Frame, true),
+            step(EffectTarget::Frame, false),
+        ]));
     }
 }

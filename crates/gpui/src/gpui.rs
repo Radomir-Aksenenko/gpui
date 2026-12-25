@@ -213,7 +213,8 @@ pub use effect::test_effects;
 pub use effect::{
     BackdropEffect, EffectBinding, EffectBlend, EffectBuild, EffectContents, EffectEntryPoints,
     EffectFormat, EffectImage, EffectProgram, EffectShader, EffectState, EffectStep, EffectTarget,
-    EffectTexture, PlacedEffect, effect_scissor, effect_texture_aliases,
+    EffectTexture, PlacedEffect, effect_scissor, effect_steps_read_frame_before_write,
+    effect_texture_aliases,
 };
 #[doc(hidden)]
 pub use effect::{

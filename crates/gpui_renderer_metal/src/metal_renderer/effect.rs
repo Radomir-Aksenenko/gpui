@@ -5,7 +5,7 @@ use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
     EffectPoolKey, EffectShader, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
-    PlacedEffect, effect_groups, effect_scissor,
+    PlacedEffect, effect_groups, effect_scissor, effect_steps_read_frame_before_write,
 };
 use naga::back::msl;
 use objc2_metal::{
@@ -1249,10 +1249,7 @@ fn copy_stale_areas(
 ) -> Result<()> {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
-            && run.job.effect.steps[run.next..]
-                .iter()
-                .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
-                .any(EffectStep::reads_frame)
+            && effect_steps_read_frame_before_write(&run.job.effect.steps[run.next..])
     };
     if !runs.iter().any(needs_copy) {
         return Ok(());

@@ -4,7 +4,7 @@ use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
     EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
-    PlacedEffect, effect_groups, effect_scissor,
+    PlacedEffect, effect_groups, effect_scissor, effect_steps_read_frame_before_write,
 };
 use std::{rc::Weak, sync};
 
@@ -1526,10 +1526,7 @@ fn copy_stale_areas(
 ) {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
-            && run.placed.effect.steps[run.next..]
-                .iter()
-                .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
-                .any(EffectStep::reads_frame)
+            && effect_steps_read_frame_before_write(&run.placed.effect.steps[run.next..])
     };
     for run in runs {
         if !needs_copy(run) {
