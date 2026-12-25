@@ -518,7 +518,7 @@ impl D3D11Renderer {
         self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_quads(0, count)?;
+        self.draw_pipeline(&self.pipelines.quad_pipeline, 0, count, None)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
 
@@ -534,11 +534,11 @@ impl D3D11Renderer {
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
         self.clear_opaque_quads(&scene.quads, 0..count, scale, None)?;
-        self.draw_quads(0, count)?;
+        self.draw_pipeline(&self.pipelines.quad_pipeline, 0, count, None)?;
         let cleared = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
-        self.draw_quads(0, count)?;
+        self.draw_pipeline(&self.pipelines.quad_pipeline, 0, count, None)?;
         Ok((cleared, self.read_render_target(raw)?))
     }
 
@@ -1016,10 +1016,15 @@ impl D3D11Renderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => self.draw_pipeline(
+                    &self.pipelines.shadow_pipeline,
+                    range.start,
+                    range.len(),
+                    None,
+                ),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_pipeline(&self.pipelines.quad_pipeline, range.start, range.len(), None)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1027,18 +1032,37 @@ impl D3D11Renderer {
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    self.draw_pipeline(
+                        &self.pipelines.path_tile_pipeline,
+                        tiles_start,
+                        path_tile_cursor - tiles_start,
+                        None,
+                    )
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
+                PrimitiveBatch::Underlines(range) => self.draw_pipeline(
+                    &self.pipelines.underline_pipeline,
+                    range.start,
+                    range.len(),
+                    None,
+                ),
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_pipeline(
+                    &self.pipelines.mono_sprites,
+                    range.start,
+                    range.len(),
+                    Some(texture_id),
+                ),
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => self.draw_pipeline(
+                    &self.pipelines.subpixel_sprites,
+                    range.start,
+                    range.len(),
+                    Some(texture_id),
+                ),
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_pipeline(
+                    &self.pipelines.poly_sprites,
+                    range.start,
+                    range.len(),
+                    Some(texture_id),
+                ),
                 // Custom passes other than effects have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(range) => {
                     let mut frame_is_bound = true;
@@ -1539,145 +1563,38 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
-        if tile_range.is_empty() {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.path_tile_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            tile_range.start as u32,
-            tile_range.len() as u32,
-        )
-    }
-
-    fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_monochrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
+    fn draw_pipeline<T>(
+        &self,
+        pipeline: &PipelineState<T>,
         start: usize,
         len: usize,
+        texture_id: Option<AtlasTextureId>,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
+        let texture_view = match texture_id {
+            Some(id) => match self.atlas.get_texture_view(id) {
+                Some(view) => Some(view),
+                None => return Ok(()),
+            },
+            None => None,
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
+        let batch_params_buffer = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let texture = texture_view
+            .as_ref()
+            .map(|view| (view.as_slice(), slice::from_ref(&self.globals.sampler)));
+        pipeline.draw_range(
             &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
+            batch_params_buffer,
             start as u32,
             len as u32,
-        )
-    }
-
-    fn draw_subpixel_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_polychrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            texture,
         )
     }
 
@@ -2131,6 +2048,10 @@ impl<T> PipelineState<T> {
         batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
+        texture: Option<(
+            &[Option<ID3D11ShaderResourceView>],
+            &[Option<ID3D11SamplerState>],
+        )>,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
@@ -2144,39 +2065,17 @@ impl<T> PipelineState<T> {
             &self.depth_stencil_state,
         );
         unsafe {
+            if let Some((views, sampler)) = texture {
+                device_context.PSSetSamplers(0, Some(sampler));
+                device_context.VSSetShaderResources(0, Some(views));
+                device_context.PSSetShaderResources(0, Some(views));
+            }
             device_context.DrawInstanced(4, instance_count, 0, 0);
-        }
-        Ok(())
-    }
-
-    fn draw_range_with_texture(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        texture: &[Option<ID3D11ShaderResourceView>],
-        batch_params_buffer: &ID3D11Buffer,
-        sampler: &[Option<ID3D11SamplerState>],
-        first_instance: u32,
-        instance_count: u32,
-    ) -> Result<()> {
-        self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-            let unbound = [None];
-            device_context.VSSetShaderResources(0, Some(&unbound));
-            device_context.PSSetShaderResources(0, Some(&unbound));
+            if texture.is_some() {
+                let unbound = [None];
+                device_context.VSSetShaderResources(0, Some(&unbound));
+                device_context.PSSetShaderResources(0, Some(&unbound));
+            }
         }
         Ok(())
     }
