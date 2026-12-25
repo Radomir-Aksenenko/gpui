@@ -9,6 +9,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Write as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -32,7 +33,7 @@ pub(super) fn register(
     Ok(())
 }
 
-fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
+pub(super) fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
     resolve_xdg_dir(
         var,
         env::var_os(var).as_deref(),
@@ -41,7 +42,7 @@ fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
     )
 }
 
-fn resolve_xdg_dir(
+pub(super) fn resolve_xdg_dir(
     var: &str,
     var_value: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -106,7 +107,7 @@ fn register_in(
     );
     let desktop_changed = existing_desktop.as_ref() != Some(&desktop_entry);
     if desktop_changed {
-        write_atomically(&desktop_path, &desktop_entry)?;
+        write_atomically(&desktop_path, &desktop_entry, 0o666)?;
     }
 
     let mimeapps_path = config_home.join("mimeapps.list");
@@ -114,7 +115,7 @@ fn register_in(
     let mimeapps_changed = if let Some(contents) =
         update_mimeapps(existing_mimeapps.as_deref(), &mime_type, &desktop_id)
     {
-        write_atomically(&mimeapps_path, &contents)?;
+        write_atomically(&mimeapps_path, &contents, 0o666)?;
         true
     } else {
         false
@@ -337,7 +338,7 @@ fn split_entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim_end(), value))
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>> {
+pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -345,7 +346,8 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+/// The umask removes bits of `mode`.
+pub(super) fn write_atomically(path: &Path, contents: &str, mode: u32) -> Result<()> {
     // A link, as tools for dotfiles make, stays one.
     let target = fs::canonicalize(path);
     let path = target.as_deref().unwrap_or(path);
@@ -356,7 +358,12 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     fs::create_dir_all(parent)?;
 
     let temp_path = parent.join(format!(".gpui-{}.tmp", std::process::id()));
-    fs::File::create(&temp_path)
+    fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&temp_path)
         .and_then(|mut file| {
             file.write_all(contents.as_bytes())?;
             file.sync_all()
