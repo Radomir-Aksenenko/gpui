@@ -350,6 +350,9 @@ pub(crate) struct X11ClientState {
     monitor_refresh_rates: Vec<(Bounds<i32>, Duration)>,
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
+    /// What the held key typed if it is part of a Compose sequence. It types that again when it
+    /// repeats, because Compose would take every repeat for the next key of the sequence.
+    composed_repeat: Option<Keystroke>,
     /// The name that each pressed key had, which its release has too.
     pressed_keys: FxHashMap<xproto::Keycode, String>,
     pub(crate) cursor_handle: cursor::Handle,
@@ -845,6 +848,7 @@ impl X11Connection {
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
+                composed_repeat: None,
                 pressed_keys: Default::default(),
                 composing: false,
                 ime_focus: None,
@@ -2210,10 +2214,30 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
+                let keystroke = 'key: {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
+
+                    let composing = |state: &X11ClientState| {
+                        state.compose_state.as_ref().is_some_and(|compose| {
+                            matches!(
+                                compose.status(),
+                                xkbc::Status::Composed | xkbc::Status::Composing
+                            )
+                        })
+                    };
+                    let types_text = modifiers.is_subset_of(&Modifiers::shift());
+                    if state.held_key == Some(event.detail)
+                        && let Some(composed) = &state.composed_repeat
+                        && composing(&state)
+                    {
+                        break 'key if types_text {
+                            composed.clone()
+                        } else {
+                            keystroke
+                        };
+                    }
 
                     if keysym.is_modifier_key() {
                         return Some(());
@@ -2221,7 +2245,7 @@ impl X11Client {
 
                     // Keys with other modifiers insert no text, so they don't compose it either.
                     let state_mut = &mut *state;
-                    if modifiers.is_subset_of(&Modifiers::shift())
+                    if types_text
                         && let Some(mut compose_state) = take_compose_state(
                             &mut state_mut.compose_state,
                             &mut state_mut.compose_loader,
@@ -2252,6 +2276,8 @@ impl X11Client {
                         state = self.0.borrow_mut();
                         state.compose_field = field;
                     }
+                    state.composed_repeat =
+                        (types_text && composing(&state)).then(|| keystroke.clone());
                     keystroke
                 };
                 let is_held = state.held_key.replace(event.detail) == Some(event.detail);
@@ -2975,6 +3001,7 @@ impl X11Client {
 
     fn handle_keyboard_layout_change(&self) {
         let mut state = self.0.borrow_mut();
+        state.composed_repeat = None;
         let layout = LinuxKeyboardLayout::from_xkb(&state.xkb);
         if layout != state.keyboard_layout {
             state.keyboard_layout = layout;
