@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
+use smallvec::{SmallVec, smallvec};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
 ///
@@ -116,6 +117,31 @@ pub struct EffectTexture {
     pub format: EffectFormat,
     /// The number of mip levels.
     pub mip_levels: u32,
+}
+
+impl EffectTexture {
+    /// The number of bytes needed for all mip levels of this texture.
+    pub fn byte_size(self) -> u64 {
+        (0..self.mip_levels)
+            .map(|mip| {
+                let [width, height] = self.size.map(|side| u64::from((side >> mip).max(1)));
+                width * height * u64::from(self.format.bytes_per_texel())
+            })
+            .sum()
+    }
+
+    /// Checks that the texture's size and mip count fit within `max_dimension`.
+    pub fn validate(self, max_dimension: u32) -> anyhow::Result<()> {
+        let [width, height] = self.size;
+        anyhow::ensure!(
+            (1..=max_dimension).contains(&width)
+                && (1..=max_dimension).contains(&height)
+                && (1..=width.max(height).ilog2() + 1).contains(&self.mip_levels),
+            "invalid effect texture size {width}x{height} with {} mip levels",
+            self.mip_levels
+        );
+        Ok(())
+    }
 }
 
 /// A texture that stays on the GPU for as long as the caller keeps it, for contents that don't change every frame.
@@ -474,6 +500,58 @@ pub fn effect_scissor(
     let right = (bounds.right().0.ceil().max(0.) as u32).min(width);
     let bottom = (bounds.bottom().0.ceil().max(0.) as u32).min(height);
     (left < right && top < bottom).then(|| [left, top, right - left, bottom - top])
+}
+
+/// Returns, for each slot in `textures`, an earlier slot whose storage it can reuse because that
+/// slot's last use precedes a full-texture overwrite of this slot.
+pub fn effect_texture_aliases(
+    textures: &[EffectTexture],
+    steps: &[EffectStep],
+) -> SmallVec<[Option<usize>; 8]> {
+    let mut aliases = smallvec![None; textures.len()];
+    if textures.len() < 2 || steps.len() < 2 {
+        return aliases;
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Lifetime {
+        clear: Option<usize>,
+        last: usize,
+    }
+    let mut lifetimes: SmallVec<[Lifetime; 8]> = smallvec![Lifetime::default(); textures.len()];
+    for (step_index, step) in steps.iter().enumerate().rev() {
+        if let EffectTarget::Texture { index, mip: 0 } = step.target()
+            && textures
+                .get(index)
+                .is_some_and(|texture| texture.mip_levels == 1)
+        {
+            let life = &mut lifetimes[index];
+            life.last = life.last.max(step_index);
+            life.clear = matches!(
+                step,
+                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
+            )
+            .then_some(step_index);
+        }
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding
+                && let Some(life) = lifetimes.get_mut(index)
+            {
+                life.last = life.last.max(step_index);
+                life.clear = None;
+            }
+        }
+    }
+    for (slot, description) in textures.iter().enumerate() {
+        if let Some(first) = lifetimes[slot].clear
+            && let Some(previous) = lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                life.clear.is_some() && life.last < first && textures[i] == *description
+            })
+        {
+            lifetimes[previous].clear = None;
+            aliases[slot] = Some(previous);
+        }
+    }
+    aliases
 }
 
 /// Effects for the tests of renderers.
