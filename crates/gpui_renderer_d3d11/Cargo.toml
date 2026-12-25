@@ -40,6 +40,9 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
 ] }
 
+[build-dependencies]
+gpui_util.workspace = true
+
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
 
