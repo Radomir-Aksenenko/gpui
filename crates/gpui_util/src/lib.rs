@@ -16,6 +16,8 @@ pub mod arc_cow;
 pub mod collections;
 #[doc(hidden)]
 pub mod font_data_cache;
+#[doc(hidden)]
+pub mod shader_build;
 
 /// Resolves a single helper filename beside the running executable, without
 /// searching `PATH` or checking the filesystem for the helper.

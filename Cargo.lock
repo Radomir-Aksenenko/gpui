@@ -2546,6 +2546,7 @@ dependencies = [
  "dispatch2",
  "etagere",
  "gpui",
+ "gpui_util",
  "log",
  "naga",
  "objc2 0.6.5",
