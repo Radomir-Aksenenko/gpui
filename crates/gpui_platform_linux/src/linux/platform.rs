@@ -1772,24 +1772,17 @@ fn quoted_value_eq_ignore_ascii_case(raw_value: &str, expected: &str) -> bool {
     !escaped && expected_bytes.next().is_none()
 }
 
-/// Removes the byte order mark that some applications put before plain text. Metadata refers to the
-/// text as it is, so text with metadata keeps it.
+/// Removes the byte order mark and Windows line endings from plain text without metadata.
+/// Metadata refers to the text as it is, so text with metadata keeps it.
 fn normalize_clipboard_text(mut item: ClipboardItem) -> ClipboardItem {
-    if let [gpui::ClipboardEntry::String(text)] = item.entries.as_mut_slice()
-        && text.metadata.is_none()
-        && text.text.starts_with('\u{feff}')
-    {
-        text.text.remove(0);
+    for entry in &mut item.entries {
+        if let gpui::ClipboardEntry::String(text) = entry
+            && text.metadata.is_none()
+        {
+            text.text = gpui::normalize_clipboard_text(std::mem::take(&mut text.text));
+        }
     }
     item
-}
-
-#[cfg(any(feature = "x11", feature = "wayland"))]
-pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
-    item.entries().iter().find_map(|entry| match entry {
-        gpui::ClipboardEntry::Image(image) => Some(image),
-        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
-    })
 }
 
 /// The mime types that other programs read copied files from, and the item's files in each.
@@ -1905,17 +1898,7 @@ pub(super) fn file_uri_list(paths: &gpui::FileDragPaths) -> String {
 /// The paths of the local files that a `text/uri-list` names.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn paths_from_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {
-    uri_list
-        .lines()
-        .filter_map(|uri| Url::parse(uri).log_err())
-        .filter_map(|url| {
-            let path = crate::linux::copied_files::local_file_path(&url);
-            if path.is_none() {
-                log::error!("Failed to turn {url:?} into a file path");
-            }
-            path
-        })
-        .collect()
+    crate::linux::copied_files::parse_uri_list(uri_list)
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -3737,17 +3720,26 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_text_strips_only_the_initial_byte_order_mark() {
+    fn clipboard_text_loses_its_byte_order_mark_and_windows_line_endings() {
         for (received, expected) in [
             ("\u{feff}https://t.me/telegram", "https://t.me/telegram"),
             ("\u{feff}\u{feff}ёж", "\u{feff}ёж"),
             ("a\u{feff}b", "a\u{feff}b"),
+            ("first\r\nsecond\rthird", "first\nsecond\rthird"),
             ("", ""),
         ] {
             let plain = ClipboardItem::new_string(received.into());
+            let expected = ClipboardItem::new_string(expected.into());
+            assert_eq!(normalize_clipboard_text(plain.clone()), expected);
+            let next_to_files = |text: ClipboardItem| {
+                let files = gpui::ExternalPaths([PathBuf::from("/a.txt")].into_iter().collect());
+                let mut entries = vec![gpui::ClipboardEntry::ExternalPaths(files)];
+                entries.extend(text.entries);
+                ClipboardItem { entries }
+            };
             assert_eq!(
-                normalize_clipboard_text(plain),
-                ClipboardItem::new_string(expected.into())
+                normalize_clipboard_text(next_to_files(plain)),
+                next_to_files(expected)
             );
             let tagged = ClipboardItem::new_string_with_json_metadata(received.into(), vec![3]);
             assert_eq!(normalize_clipboard_text(tagged.clone()), tagged);

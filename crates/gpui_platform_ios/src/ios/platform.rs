@@ -16,10 +16,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
-    WindowParams,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -53,6 +53,7 @@ pub(crate) struct IosPlatformState {
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
 }
 
 impl Default for IosPlatform {
@@ -76,6 +77,7 @@ impl IosPlatform {
             power_mode_observer: RefCell::new(None),
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
+            clipboard_image_preferences: RefCell::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -375,9 +377,16 @@ impl Platform for IosPlatform {
         pasteboard::write(&UIPasteboard::generalPasteboard(), &item);
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.0.clipboard_image_preferences.replace(preferences);
+    }
+
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let ClipboardKind::Standard = kind;
-        pasteboard::read(&UIPasteboard::generalPasteboard())
+        pasteboard::read(
+            &UIPasteboard::generalPasteboard(),
+            &self.0.clipboard_image_preferences.borrow(),
+        )
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -481,7 +490,7 @@ impl SFSafariViewController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Image, ImageFormat};
+    use gpui::{ClipboardEntry, ClipboardString, ExternalPaths, Image, ImageFormat};
     use objc2::{
         ClassType,
         runtime::{AnyClass, Imp, Sel},
@@ -518,9 +527,43 @@ mod tests {
             ClipboardItem::new_image(&Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3])),
             ClipboardItem::new_image(&Image::from_bytes(ImageFormat::WEBP, vec![4, 5, 6])),
             ClipboardItem::new_string("after the image".into()),
+            ClipboardItem::new_string(String::new()),
         ] {
             platform.write_clipboard(ClipboardKind::Standard, item.clone());
             assert_eq!(platform.read_clipboard(ClipboardKind::Standard), Some(item));
         }
+    }
+
+    #[test]
+    fn clipboard_follows_the_rules_of_the_other_platforms() {
+        use_private_pasteboard();
+        let platform = IosPlatform::new();
+        let copy = |entries: Vec<ClipboardEntry>| {
+            platform.write_clipboard(ClipboardKind::Standard, ClipboardItem { entries });
+            platform.read_clipboard(ClipboardKind::Standard)
+        };
+        let text = |text: &str| ClipboardEntry::String(ClipboardString::new(text.into()));
+        let custom = ImageFormat::from_mime_type("image/x-gpui-test").unwrap();
+        let image = Image::from_bytes(custom.clone(), vec![7, 8]);
+
+        assert_eq!(
+            copy(vec![text("\u{feff}first\r\nsecond")]),
+            Some(ClipboardItem::new_string("first\nsecond".into()))
+        );
+        let tagged = ClipboardString::new("a".into()).with_json_metadata(vec![1]);
+        assert_eq!(
+            copy(vec![ClipboardEntry::String(tagged), text("b")]),
+            Some(ClipboardItem::new_string("ab".into()))
+        );
+        let paths = ExternalPaths([PathBuf::from("/a.txt")].into_iter().collect());
+        assert_eq!(
+            copy(vec![text(""), ClipboardEntry::ExternalPaths(paths)]),
+            Some(ClipboardItem::new_string("/a.txt".into()))
+        );
+        platform.set_clipboard_image_preferences(ClipboardImagePreferences::new(&[custom]));
+        assert_eq!(
+            copy(vec![ClipboardEntry::Image(image.clone())]),
+            Some(ClipboardItem::new_image(&image))
+        );
     }
 }
