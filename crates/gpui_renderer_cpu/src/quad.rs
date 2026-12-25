@@ -149,9 +149,15 @@ impl Frame {
                 continue;
             }
             for y in rows.clone() {
-                let covers = whole.iter().zip(border);
-                let covers = covers.map(|(&whole, &border)| Cover { whole, border });
-                self.blend(paint, canvas, x, y, covers);
+                if let Some(dashes) = &self.dashes
+                    && let Some(dash) = dashes.straight_side_alpha(x, x + whole.len() as i32 - 1, y)
+                {
+                    self.blend_uniform_dash(paint, canvas, x, y, whole, border, dash);
+                } else {
+                    let covers = whole.iter().zip(border);
+                    let covers = covers.map(|(&whole, &border)| Cover { whole, border });
+                    self.blend(paint, canvas, x, y, covers);
+                }
             }
         }
         for Middle { columns, cover } in middles {
@@ -169,6 +175,10 @@ impl Frame {
                     wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
                 } else if cover.border == 0.0 && cover.whole == 1.0 {
                     paint.fill(&mut canvas.pixels_from(x, y)[..columns.len()], x, y);
+                } else if let Some(dashes) = &self.dashes
+                    && let Some(run) = dashes.straight_horizontal(x, columns.end - 1, y)
+                {
+                    self.blend_horizontal_dash(paint, canvas, x, y, cover, columns.len(), run);
                 } else {
                     self.blend(
                         paint,
@@ -200,6 +210,71 @@ impl Frame {
         });
         color[3] = alpha;
         Some(Wash::new(color))
+    }
+
+    fn blend_uniform_dash(
+        &self,
+        paint: &mut BackgroundPaint<'_>,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        y: i32,
+        whole: &[f32],
+        border: &[f32],
+        dash: f32,
+    ) {
+        let len = whole.len();
+        let border_alpha = self.color[3] * dash;
+        let mut idx = 0;
+        while idx < len {
+            let cx = x + idx as i32;
+            let four = paint.four(cx, y);
+            let mut weights = [[0; 4]; 2];
+            for (slot, offset) in (idx..(idx + 4).min(len)).enumerate() {
+                let b = border[offset] * border_alpha;
+                weights[0][slot] = blend::weight(b);
+                weights[1][slot] = blend::weight((whole[offset] - b) * four.alpha[slot]);
+            }
+            with_four(canvas.pixels_from(cx, y), 0, |pixels| {
+                blend::blend_neighbors(pixels, [&self.channels, &four.channels], weights);
+            });
+            idx += 4;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blend_horizontal_dash(
+        &self,
+        paint: &mut BackgroundPaint<'_>,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        y: i32,
+        cover: Cover,
+        len: usize,
+        (pos0, step, velocity, inv_velocity, period, inv_period): (f32, f32, f32, f32, f32, f64),
+    ) {
+        let border_full = cover.border * self.color[3];
+        let mut i = 0usize;
+        while i < len {
+            let cx = x + i as i32;
+            let four = paint.four(cx, y);
+            let mut weights = [[0; 4]; 2];
+            for (slot, offset) in (i..(i + 4).min(len)).enumerate() {
+                let dash = Dashes::cover(
+                    pos0 + offset as f32 * step,
+                    velocity,
+                    inv_velocity,
+                    period,
+                    inv_period,
+                );
+                let b = border_full * dash;
+                weights[0][slot] = blend::weight(b);
+                weights[1][slot] = blend::weight((cover.whole - b) * four.alpha[slot]);
+            }
+            with_four(canvas.pixels_from(cx, y), 0, |pixels| {
+                blend::blend_neighbors(pixels, [&self.channels, &four.channels], weights);
+            });
+            i += 4;
+        }
     }
 
     /// Draws pixels from column `x` on.
@@ -241,13 +316,17 @@ const DASH: f32 = 2.0 / 3.0;
 struct Dashes {
     center: [f32; 2],
     size: [f32; 2],
+    half_size: [f32; 2],
     radii: Corners<f32>,
     widths: Edges<f32>,
     is_rounded: bool,
-    /// Dash space per pixel along each side.
+    /// Dash space per pixel along each side, and reciprocals for rounded straight edges.
     sides: Edges<f32>,
+    inv_sides: Edges<f32>,
     corners: Corners<f32>,
     starts: Starts,
+    /// Precomputed dash period for rounded boxes (`None` when `starts.end < 1.0`).
+    rounded_period: Option<(f32, f64)>,
 }
 
 /// A side of a box whose border has dashes.
@@ -266,7 +345,6 @@ struct Starts {
     bottom_left: f32,
     left: f32,
     top_left: f32,
-    end: f32,
 }
 
 impl Dashes {
@@ -305,9 +383,16 @@ impl Dashes {
             bottom + (size[0] - radii.bottom_right - radii.bottom_left) * sides.bottom;
         let left = bottom_left + arc(radii.bottom_left, corners.bottom_left);
         let top_left = left + (size[1] - radii.bottom_left - radii.top_left) * sides.left;
+        let end = top_left + arc(radii.top_left, corners.top_left);
+        let rounded_period = (end >= 1.0).then(|| {
+            let period = end / end.floor();
+            (period, 1.0 / f64::from(period))
+        });
+        let inv_sides = sides.map(|&v| if v == 0.0 { 0.0 } else { 1.0 / v });
         Self {
             center,
             size,
+            half_size: size.map(|length| length * 0.5),
             is_rounded: radii != Corners::default(),
             starts: Starts {
                 right,
@@ -315,17 +400,35 @@ impl Dashes {
                 bottom_left,
                 left,
                 top_left,
-                end: top_left + arc(radii.top_left, corners.top_left),
             },
+            rounded_period,
             radii,
             widths,
             sides,
+            inv_sides,
             corners,
         }
     }
 
-    /// How much of a pixel on the border a dash covers.
-    fn alpha(&self, x: i32, y: i32) -> f32 {
+    /// Evaluates dash coverage from `(position, velocity, inv_velocity, period, inv_period)`.
+    #[inline(always)]
+    fn cover(position: f32, velocity: f32, inv_velocity: f32, period: f32, inv_period: f64) -> f32 {
+        let half = period * 0.5;
+        let shifted = position + half - DASH * 0.5;
+        let p64 = f64::from(period);
+        let s64 = f64::from(shifted);
+        let rem = (s64 - (s64 * inv_period).trunc() * p64) as f32;
+        let centered = rem - half;
+        let distance = centered.abs() - DASH * 0.5;
+        if velocity == 0.0 {
+            return if distance < 0.0 { 1.0 } else { 0.0 };
+        }
+        (0.5 - distance * inv_velocity).clamp(0.0, 1.0)
+    }
+
+    /// Classifies pixel `(x, y)` to a box side and its box-local coordinates.
+    #[inline(always)]
+    fn classify(&self, x: i32, y: i32) -> (BoxSide, [f32; 2], [f32; 2], [f32; 2], f32, f32, f32) {
         let from_center = [
             x as f32 + 0.5 - self.center[0],
             y as f32 + 0.5 - self.center[1],
@@ -338,12 +441,9 @@ impl Dashes {
             (false, true) => radii.top_right,
             (false, false) => radii.bottom_right,
         };
-        let from_corner: [f32; 2] =
-            std::array::from_fn(|axis| from_center[axis].abs() - self.size[axis] / 2.0);
-        let from_middle = from_corner.map(|distance| distance + radius);
-        let point: [f32; 2] = std::array::from_fn(|axis| from_center[axis] + self.size[axis] / 2.0);
-        // The nearest border to the side and the nearest one above or below, and how deep the pixel
-        // is in them.
+        let from_middle: [f32; 2] =
+            std::array::from_fn(|axis| from_center[axis].abs() - self.half_size[axis] + radius);
+        let point: [f32; 2] = std::array::from_fn(|axis| from_center[axis] + self.half_size[axis]);
         let nearest = |axis: usize, is_first: bool, first: f32, last: f32| {
             let to_first = point[axis];
             let to_last = self.size[axis] - point[axis];
@@ -360,11 +460,9 @@ impl Dashes {
         };
         let (is_left, side_width, side_depth) = nearest(0, is_left, widths.left, widths.right);
         let (is_top, flat_width, flat_depth) = nearest(1, is_top, widths.top, widths.bottom);
-        // The side whose border the pixel is deeper in.
         let is_horizontal = if cfg!(gpui_overlapping_borders) {
             side_depth < flat_depth
         } else {
-            // The original shader chooses by distance to the outer edge.
             from_middle[0] < from_middle[1]
         };
         let side = match (is_horizontal, is_left, is_top) {
@@ -373,50 +471,139 @@ impl Dashes {
             (false, true, _) => BoxSide::Left,
             (false, false, _) => BoxSide::Right,
         };
-        let (position, velocity, length) = if self.is_rounded {
+        (
+            side,
+            point,
+            from_center,
+            from_middle,
+            radius,
+            side_width,
+            flat_width,
+        )
+    }
+
+    /// If every pixel in `x0..=x1` on row `y` lies on the same left or right straight edge of a
+    /// rounded box, returns its uniform dash coverage.
+    fn straight_side_alpha(&self, x0: i32, x1: i32, y: i32) -> Option<f32> {
+        if !self.is_rounded {
+            return None;
+        }
+        let (period, inv_period) = self.rounded_period?;
+        let (s0, point0, _, fm0, ..) = self.classify(x0, y);
+        let (s1, _, _, fm1, ..) = self.classify(x1, y);
+        if (fm0[0] >= 0.0 && fm0[1] >= 0.0) || (fm1[0] >= 0.0 && fm1[1] >= 0.0) {
+            return None;
+        }
+        let (position, velocity, inv_velocity) = match (s0, s1) {
+            (BoxSide::Left, BoxSide::Left) => (
+                self.starts.top_left - (point0[1] - self.radii.top_left) * self.sides.left,
+                self.sides.left,
+                self.inv_sides.left,
+            ),
+            (BoxSide::Right, BoxSide::Right) => (
+                self.starts.right + (point0[1] - self.radii.top_right) * self.sides.right,
+                self.sides.right,
+                self.inv_sides.right,
+            ),
+            _ => return None,
+        };
+        Some(Self::cover(
+            position,
+            velocity,
+            inv_velocity,
+            period,
+            inv_period,
+        ))
+    }
+
+    /// If every pixel in `x0..=x1` on row `y` lies on the same top or bottom straight edge of a
+    /// rounded box, returns `(pos0, step, velocity, inv_velocity, period, inv_period)`.
+    fn straight_horizontal(
+        &self,
+        x0: i32,
+        x1: i32,
+        y: i32,
+    ) -> Option<(f32, f32, f32, f32, f32, f64)> {
+        if !self.is_rounded {
+            return None;
+        }
+        let (period, inv_period) = self.rounded_period?;
+        let (s0, point0, _, fm0, ..) = self.classify(x0, y);
+        let (s1, _, _, fm1, ..) = self.classify(x1, y);
+        if (fm0[0] >= 0.0 && fm0[1] >= 0.0) || (fm1[0] >= 0.0 && fm1[1] >= 0.0) {
+            return None;
+        }
+        let xm = x0 + (x1 - x0) / 2;
+        let (sm, _, _, fmm, ..) = self.classify(xm, y);
+        if fmm[0] >= 0.0 && fmm[1] >= 0.0 {
+            return None;
+        }
+        let (pos0, step, velocity, inv_velocity) = match (s0, sm, s1) {
+            (BoxSide::Top, BoxSide::Top, BoxSide::Top) => (
+                (point0[0] - self.radii.top_left) * self.sides.top,
+                self.sides.top,
+                self.sides.top,
+                self.inv_sides.top,
+            ),
+            (BoxSide::Bottom, BoxSide::Bottom, BoxSide::Bottom) => (
+                self.starts.bottom_left - (point0[0] - self.radii.bottom_left) * self.sides.bottom,
+                -self.sides.bottom,
+                self.sides.bottom,
+                self.inv_sides.bottom,
+            ),
+            _ => return None,
+        };
+        Some((pos0, step, velocity, inv_velocity, period, inv_period))
+    }
+
+    /// How much of a pixel on the border a dash covers.
+    fn alpha(&self, x: i32, y: i32) -> f32 {
+        let (side, point, from_center, from_middle, radius, side_width, flat_width) =
+            self.classify(x, y);
+        if self.is_rounded {
+            let Some((period, inv_period)) = self.rounded_period else {
+                return 1.0;
+            };
             let (position, velocity) =
                 self.position_around(point, from_center, from_middle, radius, side);
-            (position, velocity, self.starts.end)
+            let inv_velocity = if velocity == 0.0 { 0.0 } else { 1.0 / velocity };
+            return Self::cover(position, velocity, inv_velocity, period, inv_period);
+        }
+        let is_horizontal = matches!(side, BoxSide::Top | BoxSide::Bottom);
+        let (axis, width) = if is_horizontal {
+            (0, flat_width)
         } else {
-            let (axis, width) = if is_horizontal {
-                (0, flat_width)
-            } else {
-                (1, side_width)
-            };
-            let width = if cfg!(gpui_overlapping_borders) {
-                width
-            } else if is_horizontal {
-                widths.top.max(widths.bottom)
-            } else {
-                widths.left.max(widths.right)
-            };
-            if width == 0.0 {
-                return 0.0;
-            }
-            let velocity = 1.0 / 3.0 / width;
-            // A side ends with a dash and not with a gap.
-            (
-                point[axis] * velocity,
-                velocity,
-                self.size[axis] * velocity - DASH,
-            )
+            (1, side_width)
         };
+        let width = if cfg!(gpui_overlapping_borders) {
+            width
+        } else if is_horizontal {
+            self.widths.top.max(self.widths.bottom)
+        } else {
+            self.widths.left.max(self.widths.right)
+        };
+        if width == 0.0 {
+            return 0.0;
+        }
+        let velocity = 1.0 / 3.0 / width;
+        // A side ends with a dash and not with a gap.
+        let position = point[axis] * velocity;
+        let length = self.size[axis] * velocity - DASH;
         let period = if length >= 1.0 {
             length / length.floor()
-        } else if !self.is_rounded && length > DASH {
+        } else if length > DASH {
             // The gap between the dashes at the ends is shorter than usual.
             length
         } else {
             return 1.0;
         };
-        let centered = (position + period / 2.0 - DASH / 2.0) % period - period / 2.0;
-        let distance = centered.abs() - DASH / 2.0;
-        if velocity == 0.0 {
-            // There is no border on this side or corner itself. A wide one of the opposite side
-            // covers it, or its edge is soft.
-            return if distance < 0.0 { 1.0 } else { 0.0 };
-        }
-        (0.5 - distance / velocity).clamp(0.0, 1.0)
+        Self::cover(
+            position,
+            velocity,
+            1.0 / velocity,
+            period,
+            1.0 / f64::from(period),
+        )
     }
 
     fn position_around(
@@ -547,5 +734,179 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dashed_straight_edges_match_pixel_alpha() {
+        let cases = [
+            // Typical rounded card with uniform border.
+            ((10.25, 8.5, 140.0, 96.0), [16.0; 4], [3.0; 4]),
+            // Asymmetric radii and overlapping mixed border widths including zero.
+            (
+                (1.25, 2.5, 88.5, 72.25),
+                [2.0, 18.0, 24.0, 6.0],
+                [0.0, 4.0, 12.0, 2.5],
+            ),
+            // Sharp-cornered dashed box (is_rounded == false).
+            ((0.0, 0.0, 80.0, 60.0), [0.0; 4], [2.0, 3.0, 4.0, 1.5]),
+            // Tiny rounded box where starts.end < 1.0 (rounded_period == None).
+            ((0.0, 0.0, 8.0, 8.0), [2.0; 4], [4.0; 4]),
+        ];
+        let mut saw_side = false;
+        let mut saw_horiz = false;
+        for ((ox, oy, w, h), radii, widths) in cases {
+            let quad = Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(ox), ScaledPixels(oy)),
+                    size(ScaledPixels(w), ScaledPixels(h)),
+                ),
+                border_style: BorderStyle::Dashed,
+                corner_radii: Corners {
+                    top_left: ScaledPixels(radii[0]),
+                    top_right: ScaledPixels(radii[1]),
+                    bottom_right: ScaledPixels(radii[2]),
+                    bottom_left: ScaledPixels(radii[3]),
+                },
+                border_widths: Edges {
+                    top: ScaledPixels(widths[0]),
+                    right: ScaledPixels(widths[1]),
+                    bottom: ScaledPixels(widths[2]),
+                    left: ScaledPixels(widths[3]),
+                },
+                border_color: rgba(0x3366ccdd).into(),
+                background: rgba(0x112233aa).into(),
+                ..Quad::default()
+            };
+            let dashes = Dashes::new(&quad);
+            let x_end = (ox + w).ceil() as i32;
+            let y_end = (oy + h).ceil() as i32;
+            for y in oy.floor() as i32..y_end {
+                for (x0, x1) in [
+                    (0, 3),
+                    (x_end - 4, x_end - 1),
+                    (18, (x_end - 18).max(18)),
+                    (0, x_end - 1),
+                ] {
+                    if x0 > x1 {
+                        continue;
+                    }
+                    if let Some(alpha) = dashes.straight_side_alpha(x0, x1, y) {
+                        saw_side = true;
+                        for x in x0..=x1 {
+                            assert_eq!(
+                                alpha.to_bits(),
+                                dashes.alpha(x, y).to_bits(),
+                                "side mismatch at ({x}, {y}) for {radii:?} {widths:?}"
+                            );
+                        }
+                    }
+                    if let Some((pos0, step, vel, inv_vel, period, inv_period)) =
+                        dashes.straight_horizontal(x0, x1, y)
+                    {
+                        saw_horiz = true;
+                        for x in x0..=x1 {
+                            let got = Dashes::cover(
+                                pos0 + (x - x0) as f32 * step,
+                                vel,
+                                inv_vel,
+                                period,
+                                inv_period,
+                            );
+                            assert_eq!(
+                                got.to_bits(),
+                                dashes.alpha(x, y).to_bits(),
+                                "horiz mismatch at ({x}, {y}) for {radii:?} {widths:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Verify Dashes::cover matches `% period` directly across sample positions.
+            for &period in &[1.0f32, std::f32::consts::FRAC_PI_3, 1.3333334, 2.17] {
+                let inv_period = 1.0 / f64::from(period);
+                for step in -20..200 {
+                    let pos = step as f32 * 0.137;
+                    for &vel in &[0.0f32, 0.11111111, 0.33333334] {
+                        let inv_vel = if vel == 0.0 { 0.0 } else { 1.0 / vel };
+                        let got = Dashes::cover(pos, vel, inv_vel, period, inv_period);
+                        let centered = (pos + period / 2.0 - DASH / 2.0) % period - period / 2.0;
+                        let distance = centered.abs() - DASH / 2.0;
+                        let expected = if vel == 0.0 {
+                            if distance < 0.0 { 1.0 } else { 0.0 }
+                        } else {
+                            (0.5 - distance / vel).clamp(0.0, 1.0)
+                        };
+                        assert!(
+                            (got - expected).abs() <= 1e-6,
+                            "cover mismatch pos={pos} period={period} vel={vel}: {got} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(saw_side && saw_horiz);
+
+        // Compare full rounded dashed draw against reference Frame::blend using Dashes::alpha.
+        let (ox, oy, w, h) = (0.0f32, 0.0f32, 120.0f32, 80.0f32);
+        let quad = Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(ox), ScaledPixels(oy)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: gpui::ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(ox), ScaledPixels(oy)),
+                    size(ScaledPixels(w), ScaledPixels(h)),
+                ),
+            },
+            border_style: BorderStyle::Dashed,
+            corner_radii: Corners::all(ScaledPixels(12.0)),
+            border_widths: Edges::all(ScaledPixels(3.0)),
+            border_color: rgba(0x3366ccdd).into(),
+            background: rgba(0x112233aa).into(),
+            ..Quad::default()
+        };
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 80,
+        };
+        let mut shapes = Shapes::default();
+        let shape = shapes.get(
+            &quad.bounds,
+            &quad.corner_radii,
+            crate::corner::curve!(&quad),
+            StraightEdges::Hard,
+            Some(&quad.border_widths),
+        );
+        let frame = Frame::new(&quad, shape);
+        let mut actual = vec![0xff22_3344u32; 120 * 80];
+        let mut expected = actual.clone();
+        let mut paint = BackgroundPaint::solid(quad.background.as_solid().unwrap());
+        frame.draw(&mut paint, &mut Canvas::new(&mut actual, 120, 80), area);
+        let mut ref_canvas = Canvas::new(&mut expected, 120, 80);
+        for y in area.top..area.bottom {
+            let Row { sides, middles } = frame.shape.row(y, &area);
+            for Side { x, whole, border } in sides {
+                let covers = whole
+                    .iter()
+                    .zip(border)
+                    .map(|(&whole, &border)| Cover { whole, border });
+                frame.blend(&mut paint, &mut ref_canvas, x, y, covers);
+            }
+            for Middle { columns, cover } in middles {
+                if !columns.is_empty() {
+                    frame.blend(
+                        &mut paint,
+                        &mut ref_canvas,
+                        columns.start,
+                        y,
+                        std::iter::repeat_n(cover, columns.len()),
+                    );
+                }
+            }
+        }
+        assert_eq!(actual, expected);
     }
 }
