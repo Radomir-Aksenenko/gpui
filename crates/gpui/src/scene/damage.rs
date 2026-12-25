@@ -9,9 +9,10 @@ use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
 use crate::{
-    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, Hsla, MonochromeSprite,
-    PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
-    SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages, point, size,
+    AtlasChanges, AtlasTextureId, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    Hsla, MonochromeSprite, PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels,
+    Scene, Shadow, Size, SubpixelSprite, TileId, TransformationMatrix, Underline,
+    effect::EffectImages, point, size,
 };
 
 /// A rectangle of the render target, in whole device pixels.
@@ -64,7 +65,8 @@ impl DamageRegion {
         self.left >= self.right || self.top >= self.bottom
     }
 
-    fn union(self, other: Self) -> Self {
+    /// The smallest rectangle that covers both regions, ignoring an empty operand.
+    pub fn union(self, other: Self) -> Self {
         if self.is_empty() {
             return other;
         }
@@ -89,8 +91,27 @@ impl DamageRegion {
         }
     }
 
-    /// How many pixels a region covers that isn't empty and was clipped to the target.
+    /// The four rectangles left of `self` above, below, left and right of `inside`, which must lie
+    /// within `self`. Empty sides satisfy [`Self::is_empty`].
+    pub fn around(self, inside: Self) -> [Self; 4] {
+        let Self {
+            left: inside_left,
+            top,
+            right: inside_right,
+            bottom,
+        } = inside;
+        let [mut above, mut below, mut left, mut right] = [self; 4];
+        (above.bottom, below.top) = (top, bottom);
+        (left.top, left.right, left.bottom) = (top, inside_left, bottom);
+        (right.top, right.left, right.bottom) = (top, inside_right, bottom);
+        [above, below, left, right]
+    }
+
+    /// How many pixels the region covers, or `0` when [`Self::is_empty`].
     pub fn area(self) -> i64 {
+        if self.is_empty() {
+            return 0;
+        }
         (i64::from(self.right) - i64::from(self.left))
             * (i64::from(self.bottom) - i64::from(self.top))
     }
@@ -534,7 +555,7 @@ fn quad_key(quad: &Quad) -> u64 {
         Some(color) => (color, 0),
         None => (Hsla::default(), key(1, background)),
     };
-    Key::new(1)
+    PrimitiveKey::new(1)
         .fields([
             *border_style as u32,
             *corner_curve as u32,
@@ -545,19 +566,9 @@ fn quad_key(quad: &Quad) -> u64 {
         .bounds(&content_mask.bounds)
         .color(&fill)
         .color(border_color)
-        .floats([
-            corner_radii.top_left.0,
-            corner_radii.top_right.0,
-            corner_radii.bottom_right.0,
-            corner_radii.bottom_left.0,
-        ])
-        .floats([
-            border_widths.top.0,
-            border_widths.right.0,
-            border_widths.bottom.0,
-            border_widths.left.0,
-        ])
-        .0
+        .corners(corner_radii)
+        .edges(border_widths)
+        .finish()
 }
 
 fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
@@ -570,13 +581,13 @@ fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
         color,
         transformation,
     } = sprite;
-    Key::new(4)
+    PrimitiveKey::new(4)
         .tile(tile)
         .bounds(bounds)
         .bounds(&content_mask.bounds)
         .color(color)
         .transformation(transformation, animation.0)
-        .0
+        .finish()
 }
 
 fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
@@ -589,31 +600,39 @@ fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
         color,
         transformation,
     } = sprite;
-    Key::new(5)
+    PrimitiveKey::new(5)
         .tile(tile)
         .bounds(bounds)
         .bounds(&content_mask.bounds)
         .color(color)
         .transformation(transformation, *pad)
-        .0
+        .finish()
 }
 
 /// Hashes four fields of a primitive at a time, because a frame has thousands of glyphs.
-struct Key(u64);
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PrimitiveKey(u64);
 
-impl Key {
+impl PrimitiveKey {
     // The secrets of wyhash. No fields look like them, so neither factor of a product is zero,
     // which would leave the other one out of the key.
     const START: u64 = 0xe703_7ed1_a0b4_28db;
     const SECRET: u64 = 0xa076_1d64_78bd_642f;
 
-    fn new(kind: u64) -> Self {
+    #[inline(always)]
+    pub fn new(kind: u64) -> Self {
         Self(Self::START ^ kind)
+    }
+
+    #[inline(always)]
+    pub fn finish(self) -> u64 {
+        self.0
     }
 
     /// Multiplies the fields and folds the product like wyhash.
     #[inline(always)]
-    fn fields(self, [a, b, c, d]: [u32; 4]) -> Self {
+    pub fn fields(self, [a, b, c, d]: [u32; 4]) -> Self {
         let first = u64::from(a) | u64::from(b) << 32;
         let second = u64::from(c) | u64::from(d) << 32;
         let product = u128::from(first ^ self.0) * u128::from(second ^ Self::SECRET);
@@ -622,36 +641,60 @@ impl Key {
 
     /// Tells negative zero from zero, which at most redraws a primitive that looks the same.
     #[inline(always)]
-    fn floats(self, [a, b, c, d]: [f32; 4]) -> Self {
-        self.fields([a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()])
+    pub fn floats(self, floats: [f32; 4]) -> Self {
+        self.fields(floats.map(f32::to_bits))
     }
 
     #[inline(always)]
-    fn bounds(self, bounds: &Bounds<ScaledPixels>) -> Self {
+    pub fn bounds(self, bounds: &Bounds<ScaledPixels>) -> Self {
         let Bounds { origin, size } = bounds;
         self.floats([origin.x.0, origin.y.0, size.width.0, size.height.0])
     }
 
+    /// Adds `bounds` after moving them down by `dy`.
     #[inline(always)]
-    fn color(self, color: &Hsla) -> Self {
-        self.floats([color.h, color.s, color.l, color.a])
+    pub fn shifted_bounds(self, bounds: &Bounds<ScaledPixels>, dy: f32) -> Self {
+        let Bounds { origin, size } = bounds;
+        self.floats([origin.x.0, origin.y.0 + dy, size.width.0, size.height.0])
     }
 
     #[inline(always)]
-    fn tile(self, tile: &AtlasTile) -> Self {
+    pub fn color(self, color: &Hsla) -> Self {
+        let Hsla { h, s, l, a } = *color;
+        self.floats([h, s, l, a])
+    }
+
+    #[inline(always)]
+    pub fn corners(self, corners: &Corners<ScaledPixels>) -> Self {
+        let Corners {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        } = *corners;
+        self.floats([top_left.0, top_right.0, bottom_right.0, bottom_left.0])
+    }
+
+    #[inline(always)]
+    pub fn edges(self, edges: &Edges<ScaledPixels>) -> Self {
+        let Edges {
+            top,
+            right,
+            bottom,
+            left,
+        } = *edges;
+        self.floats([top.0, right.0, bottom.0, left.0])
+    }
+
+    #[inline(always)]
+    pub fn tile(self, tile: &AtlasTile) -> Self {
         let AtlasTile {
-            texture_id,
-            tile_id,
+            texture_id: AtlasTextureId { index, kind },
+            tile_id: TileId(tile_id),
             padding,
             bounds: Bounds { origin, size },
-        } = tile;
-        self.fields([
-            texture_id.index,
-            texture_id.kind as u32,
-            tile_id.0,
-            *padding,
-        ])
-        .fields([
+        } = *tile;
+        self.fields([index, kind as u32, tile_id, padding]).fields([
             origin.x.0 as u32,
             origin.y.0 as u32,
             size.width.0 as u32,
@@ -660,11 +703,13 @@ impl Key {
     }
 
     #[inline(always)]
-    fn transformation(self, transformation: &TransformationMatrix, last: u32) -> Self {
-        let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
-        let [x, y] = transformation.translation;
+    pub fn transformation(self, transformation: &TransformationMatrix, extra: u32) -> Self {
+        let TransformationMatrix {
+            rotation_scale: [[xx, xy], [yx, yy]],
+            translation: [x, y],
+        } = *transformation;
         self.floats([xx, xy, yx, yy])
-            .fields([x.to_bits(), y.to_bits(), last, 0])
+            .fields([x.to_bits(), y.to_bits(), extra, 0])
     }
 }
 

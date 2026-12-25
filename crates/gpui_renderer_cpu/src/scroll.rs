@@ -2,18 +2,12 @@
 //! instead of drawn again.
 
 use gpui::{
-    AtlasChanges, AtlasTextureId, AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges,
-    Hsla, MonochromeSprite, PaintedFrame, PaintedPath, PolychromeSprite, PrimitiveBatch, Quad,
-    ScaledPixels, Scene, Shadow, SubpixelSprite, TileId, TransformationMatrix, Underline,
+    AtlasChanges, AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla,
+    MonochromeSprite, PaintedFrame, PaintedPath, PolychromeSprite, PrimitiveBatch, PrimitiveKey,
+    Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TileId, TransformationMatrix, Underline,
 };
 
-use crate::{
-    DamageRegion,
-    frame::around,
-    glyph::{is_unit, transformed_bounds},
-    renderer::covered,
-    shadow,
-};
+use crate::{DamageRegion, renderer::covered, shadow};
 
 /// With fewer pixels to draw, looking for a scroll takes longer than it can save.
 const LARGE: i64 = 1 << 17;
@@ -65,8 +59,8 @@ impl Search {
         changes: &AtlasChanges,
         regions: &[DamageRegion],
     ) -> Option<Scroll> {
-        let region = *regions.iter().max_by_key(|region| pixels(**region))?;
-        if pixels(region) < LARGE.max(SPARSE * scene.len() as i64)
+        let region = *regions.iter().max_by_key(|region| region.area())?;
+        if region.area() < LARGE.max(SPARSE * scene.len() as i64)
             || matches!(changes, AtlasChanges::Everything)
             || has_wallpaper(scene, region)
         {
@@ -78,7 +72,14 @@ impl Search {
         }
         let scroll = find(last, scene, changes, region);
         let saves_most = scroll.as_ref().is_some_and(|scroll| {
-            scroll.rest.iter().copied().map(pixels).sum::<i64>() * 4 <= pixels(region)
+            scroll
+                .rest
+                .iter()
+                .copied()
+                .map(DamageRegion::area)
+                .sum::<i64>()
+                * 4
+                <= region.area()
         });
         if saves_most {
             // Poor searches can alternate with good ones.
@@ -102,13 +103,6 @@ pub(crate) struct Scroll {
     pub(crate) rest: Vec<DamageRegion>,
 }
 
-fn pixels(region: DamageRegion) -> i64 {
-    if region.is_empty() {
-        return 0;
-    }
-    i64::from(region.right - region.left) * i64::from(region.bottom - region.top)
-}
-
 fn moved(region: DamageRegion, by: i32) -> DamageRegion {
     DamageRegion {
         top: region.top + by,
@@ -120,10 +114,10 @@ fn moved(region: DamageRegion, by: i32) -> DamageRegion {
 /// Whether most of `region` shows a gradient, a pattern or an image, in front of which nothing can
 /// be moved.
 fn has_wallpaper(scene: &Scene, region: DamageRegion) -> bool {
-    let half = pixels(region) / 2;
+    let half = region.area() / 2;
     let fills = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
         bounds.size.width.as_f32() * bounds.size.height.as_f32() >= half as f32
-            && pixels(covered(bounds, mask, region)) >= half
+            && covered(bounds, mask, region).area() >= half
     };
     let mut quads = scene.quads.iter();
     let mut images = scene.polychrome_sprites.iter();
@@ -194,7 +188,7 @@ fn find(
         bottom: region.bottom - 1,
     };
     let to = inside.intersect(moved(inside, by));
-    if pixels(to) * 2 < pixels(region) {
+    if to.area() * 2 < region.area() {
         return None;
     }
     let filter = changes.tile_filter(scene.len());
@@ -204,9 +198,10 @@ fn find(
     };
     let before = items(&before, last.batches(), |_| false, moved(to, -by), by);
     let after = items(&after, scene.batches(), is_new, to, 0);
-    let mut rest = differences(&before, &after, pixels(region) / 2)?;
+    let mut rest = differences(&before, &after, region.area() / 2)?;
     rest.extend(
-        around(region, to)
+        region
+            .around(to)
             .into_iter()
             .filter(|part| !part.is_empty()),
     );
@@ -375,7 +370,7 @@ fn moving_boxes<T>(
 struct Item {
     /// Stands for everything that its pixels in `area` depend on. `None` if it has to be drawn
     /// again.
-    look: Option<u64>,
+    look: Option<PrimitiveKey>,
     area: DamageRegion,
 }
 
@@ -398,8 +393,7 @@ fn items(
 ) -> Vec<Item> {
     let sprites = primitives.monochrome_sprites.len() + primitives.subpixel_sprites.len();
     let mut items = Vec::with_capacity(sprites + primitives.quads.len());
-    let mut push = |area: DamageRegion, look: Option<Look>| {
-        let look = look.map(|look| look.0);
+    let mut push = |area: DamageRegion, look: Option<PrimitiveKey>| {
         let area = moved(area, by);
         items.push(Item { look, area });
     };
@@ -418,7 +412,7 @@ fn items(
         (!area.is_empty()).then_some(area)
     };
     let new = |kind, bounds: &Bounds<ScaledPixels>| {
-        is_exact(bounds).then(|| Look::new(kind).bounds(bounds, by))
+        is_exact(bounds).then(|| PrimitiveKey::new(kind).shifted_bounds(bounds, by as f32))
     };
     let glyph = |kind,
                  tile: &AtlasTile,
@@ -426,8 +420,8 @@ fn items(
                  mask: &ContentMask<ScaledPixels>,
                  color: &Hsla,
                  matrix: &TransformationMatrix| {
-        if !is_unit(matrix) {
-            let bounds = transformed_bounds(matrix, *bounds);
+        if !matrix.is_unit() {
+            let bounds = matrix.transform_bounds(*bounds);
             return Some((area_of(&bounds, mask)?, None));
         }
         let area = area_of(bounds, mask)?;
@@ -507,7 +501,7 @@ fn items(
                         push(
                             area,
                             look.map(|look| {
-                                look.tile(tile).radii(corner_radii).fields([
+                                look.tile(tile).corners(corner_radii).fields([
                                     opacity.to_bits(),
                                     u32::from(grayscale.as_bool()),
                                     u32::from(*pad),
@@ -541,7 +535,7 @@ fn items(
     items
 }
 
-fn shadow_look(shadow: &Shadow, by: i32) -> Option<Look> {
+fn shadow_look(shadow: &Shadow, by: i32) -> Option<PrimitiveKey> {
     let Shadow {
         order: _,
         blur_radius,
@@ -558,11 +552,11 @@ fn shadow_look(shadow: &Shadow, by: i32) -> Option<Look> {
     if !is_exact(bounds) || !is_exact(shape_bounds) {
         return None;
     }
-    let mut look = Look::new(0)
-        .bounds(bounds, by)
-        .bounds(shape_bounds, by)
-        .radii(corner_radii)
-        .radii(shape_corner_radii)
+    let mut look = PrimitiveKey::new(0)
+        .shifted_bounds(bounds, by as f32)
+        .shifted_bounds(shape_bounds, by as f32)
+        .corners(corner_radii)
+        .corners(shape_corner_radii)
         .color(color)
         .fields([
             blur_radius.as_f32().to_bits(),
@@ -577,7 +571,7 @@ fn shadow_look(shadow: &Shadow, by: i32) -> Option<Look> {
 }
 
 /// The look of a quad. `is_everywhere` says that it covers all pixels.
-fn quad_look(quad: &Quad, is_everywhere: bool, by: i32) -> Option<Look> {
+fn quad_look(quad: &Quad, is_everywhere: bool, by: i32) -> Option<PrimitiveKey> {
     let Quad {
         order: _,
         border_style,
@@ -592,94 +586,23 @@ fn quad_look(quad: &Quad, is_everywhere: bool, by: i32) -> Option<Look> {
     let color = background.as_solid()?;
     let has_border = *border_widths != Edges::default();
     let is_plain = !has_border && *corner_radii == Corners::default();
-    let look = Look::new(1).color(&color);
+    let look = PrimitiveKey::new(1).color(&color);
     if is_plain && is_everywhere {
         return Some(look);
     }
     if !is_exact(bounds) || has_border && *border_style != BorderStyle::Solid {
         return None;
     }
-    let look = look.bounds(bounds, by);
+    let look = look.shifted_bounds(bounds, by as f32);
     if is_plain {
         return Some(look);
     }
-    let Edges {
-        top,
-        right,
-        bottom,
-        left,
-    } = border_widths;
     Some(
-        look.radii(corner_radii)
+        look.corners(corner_radii)
             .color(border_color)
-            .floats([top, right, bottom, left].map(|width| width.as_f32()))
+            .edges(border_widths)
             .fields([*corner_curve as u32, 0, 0, 0]),
     )
-}
-
-/// A hash of four fields at a time, like the keys in the frame damage of GPUI.
-struct Look(u64);
-
-impl Look {
-    fn new(kind: u64) -> Self {
-        Self(0xe703_7ed1_a0b4_28db ^ kind)
-    }
-
-    #[inline(always)]
-    fn fields(self, [a, b, c, d]: [u32; 4]) -> Self {
-        let first = u64::from(a) | u64::from(b) << 32;
-        let second = u64::from(c) | u64::from(d) << 32;
-        let product = u128::from(first ^ self.0) * u128::from(second ^ 0xa076_1d64_78bd_642f);
-        Self(product as u64 ^ (product >> 64) as u64)
-    }
-
-    #[inline(always)]
-    fn floats(self, floats: [f32; 4]) -> Self {
-        self.fields(floats.map(f32::to_bits))
-    }
-
-    /// Adds `bounds` after moving them down by `by`.
-    #[inline(always)]
-    fn bounds(self, bounds: &Bounds<ScaledPixels>, by: i32) -> Self {
-        let Bounds { origin, size } = bounds;
-        self.floats([
-            origin.x.as_f32(),
-            origin.y.as_f32() + by as f32,
-            size.width.as_f32(),
-            size.height.as_f32(),
-        ])
-    }
-
-    #[inline(always)]
-    fn color(self, color: &Hsla) -> Self {
-        let Hsla { h, s, l, a } = *color;
-        self.floats([h, s, l, a])
-    }
-
-    fn radii(self, radii: &Corners<ScaledPixels>) -> Self {
-        let Corners {
-            top_left,
-            top_right,
-            bottom_right,
-            bottom_left,
-        } = radii;
-        self.floats([top_left, top_right, bottom_right, bottom_left].map(|r| r.as_f32()))
-    }
-
-    /// Adds the place of `tile`, which doesn't change while its pixels stay the same.
-    #[inline(always)]
-    fn tile(self, tile: &AtlasTile) -> Self {
-        let AtlasTile {
-            texture_id,
-            tile_id,
-            padding,
-            bounds: Bounds { origin, size },
-        } = tile;
-        // Each kind of sprite has its own kind of texture.
-        let AtlasTextureId { index, kind: _ } = texture_id;
-        self.fields([tile_id.0, origin.x.0 as u32, origin.y.0 as u32, *index])
-            .fields([size.width.0 as u32, size.height.0 as u32, *padding, 0])
-    }
 }
 
 /// Finds where `before` and `after` can look different. Everywhere else, both have the same items
@@ -726,7 +649,7 @@ fn differences(before: &[Item], after: &[Item], most: i64) -> Option<Vec<DamageR
                 if both.is_empty() {
                     parts.add(area)?;
                 } else {
-                    for part in around(area, both) {
+                    for part in area.around(both) {
                         parts.add(part)?;
                     }
                 }
@@ -752,28 +675,29 @@ impl Parts {
         if part.is_empty() {
             return Some(());
         }
-        let join = |one: DamageRegion, other: DamageRegion| DamageRegion {
-            left: one.left.min(other.left),
-            top: one.top.min(other.top),
-            right: one.right.max(other.right),
-            bottom: one.bottom.max(other.bottom),
-        };
         loop {
             while let Some(at) = self.parts.iter().position(|other| {
-                let few = (pixels(part) + pixels(*other)) * 3 / 2 + 256;
-                !part.intersect(*other).is_empty() || pixels(join(part, *other)) <= few
+                let few = (part.area() + other.area()) * 3 / 2 + 256;
+                !part.intersect(*other).is_empty() || part.union(*other).area() <= few
             }) {
-                part = join(part, self.parts.swap_remove(at));
+                part = part.union(self.parts.swap_remove(at));
             }
             if self.parts.len() < MOST_PARTS {
                 break;
             }
-            let more = |other: DamageRegion| pixels(join(part, other)) - pixels(other);
+            let more = |other: DamageRegion| part.union(other).area() - other.area();
             let closest = (0..self.parts.len()).min_by_key(|at| more(self.parts[*at]))?;
-            part = join(part, self.parts.swap_remove(closest));
+            part = part.union(self.parts.swap_remove(closest));
         }
         self.parts.push(part);
-        (self.parts.iter().copied().map(pixels).sum::<i64>() <= self.most).then_some(())
+        (self
+            .parts
+            .iter()
+            .copied()
+            .map(DamageRegion::area)
+            .sum::<i64>()
+            <= self.most)
+            .then_some(())
     }
 }
 

@@ -370,7 +370,7 @@ pub use scene::{
 pub use scene::{
     CompactedInstances, INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, InstanceScratch,
     InstanceSlices, MAX_IDLE_SCRATCH_BYTES, MAX_INSTANCE_BUFFER_SIZE, PartialQuads, PathScratch,
-    ScratchRetention, can_use_depth16, for_each_visible_path_tile_run,
+    PrimitiveKey, ScratchRetention, can_use_depth16, for_each_visible_path_tile_run,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scene::{CompositeImage, max_channel_delta};
