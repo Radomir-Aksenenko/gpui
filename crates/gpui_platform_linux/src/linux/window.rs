@@ -255,16 +255,6 @@ macro_rules! platform_window_methods {
             self.0.accepted_content.set(kinds);
         }
 
-        fn prompt(
-            &self,
-            _level: gpui::PromptLevel,
-            _msg: &str,
-            _detail: Option<&str>,
-            _answers: &[gpui::PromptButton],
-        ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-            None
-        }
-
         fn schedule_frame(&self) {
             self.0.schedule_frame();
         }

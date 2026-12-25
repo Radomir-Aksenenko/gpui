@@ -336,11 +336,6 @@ impl Platform for WebPlatform {
         });
     }
 
-    fn quits_after_last_window_by_default(&self) -> bool {
-        // A page cannot quit itself.
-        false
-    }
-
     fn quit(&self) {
         log::warn!("WebPlatform::quit called, but quitting is not supported in the browser .");
     }
@@ -454,10 +449,6 @@ impl Platform for WebPlatform {
         }
     }
 
-    fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
-    }
-
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
@@ -490,10 +481,6 @@ impl Platform for WebPlatform {
 
     fn callbacks(&self) -> Rc<PlatformCallbacks> {
         self.callbacks.clone()
-    }
-
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
