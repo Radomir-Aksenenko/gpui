@@ -2,6 +2,7 @@
 
 pub(crate) mod direct_manipulation;
 mod events;
+mod pen;
 mod registry;
 mod touch;
 
@@ -196,6 +197,7 @@ struct WindowsWindowState {
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
+    pen: RefCell<pen::PenState>,
 
     renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -337,6 +339,7 @@ impl WindowsWindowState {
             pending_minimize: Cell::new(None),
             hwnd,
             direct_manipulation,
+            pen: RefCell::default(),
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),

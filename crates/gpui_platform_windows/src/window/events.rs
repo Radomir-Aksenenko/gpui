@@ -10,7 +10,7 @@ use windows::{
             Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider},
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
             WindowsAndMessaging::*,
         },
     },
@@ -33,14 +33,14 @@ use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, request_foreground, start_file_drag,
+    is_window_presentable, pen, request_foreground, start_file_drag,
 };
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const MINIMIZED_WINDOW_KEEPS_BUFFERS: std::time::Duration = std::time::Duration::from_secs(30);
 
-const MOUSE_BUTTONS: [MouseButton; 5] = [
+pub(super) const MOUSE_BUTTONS: [MouseButton; 5] = [
     MouseButton::Left,
     MouseButton::Right,
     MouseButton::Middle,
@@ -48,7 +48,7 @@ const MOUSE_BUTTONS: [MouseButton; 5] = [
     MouseButton::Navigate(NavigationDirection::Forward),
 ];
 
-fn mouse_button_bit(button: MouseButton) -> u8 {
+pub(super) fn mouse_button_bit(button: MouseButton) -> u8 {
     1 << match button {
         MouseButton::Left => 0,
         MouseButton::Right => 1,
@@ -193,15 +193,17 @@ impl WindowsWindowInner {
             WM_DESTROY => self.handle_destroy_msg(),
             WM_ENABLE if wparam.0 == 0 => {
                 self.cancel_touches();
+                self.cancel_pen();
                 None
             }
             WM_POINTERCAPTURECHANGED => {
                 self.cancel_touch(wparam.loword().into());
-                None
+                self.handle_pointer_msg(handle, msg, wparam)
             }
-            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
-                self.handle_touch(handle, wparam.loword().into())
-            }
+            WM_POINTERENTER | WM_POINTERLEAVE => self.handle_pointer_msg(handle, msg, wparam),
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => self
+                .handle_pointer_msg(handle, msg, wparam)
+                .or_else(|| self.handle_touch(handle, wparam.loword().into())),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
                 self.handle_mouse_leave_msg(handle, current_mouse_button())
@@ -496,7 +498,16 @@ impl WindowsWindowInner {
             .map_or_else(current_modifiers, client_modifiers)
     }
 
+    fn should_suppress_promoted_pen_mouse(&self) -> bool {
+        // SAFETY: Reads thread-local extra info attached to the current queued mouse message.
+        self.state.pen.borrow().is_active()
+            && pen::is_promoted_pen_message(unsafe { GetMessageExtraInfo() })
+    }
+
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        if self.should_suppress_promoted_pen_mouse() {
+            return Some(0);
+        }
         let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE);
 
@@ -555,8 +566,13 @@ impl WindowsWindowInner {
             return Some(0);
         }
         // Crossing the frame can queue both client and non-client leaves.
+        self.finish_mouse_exit(pressed_button);
+        Some(0)
+    }
+
+    fn finish_mouse_exit(&self, pressed_button: Option<MouseButton>) {
         if self.state.mouse_exit_sent.replace(true) {
-            return Some(0);
+            return;
         }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
@@ -567,7 +583,7 @@ impl WindowsWindowInner {
         // Closing a window hides its HWND, which can report that the mouse left
         // before the queued destruction runs. GPUI has already removed the window.
         if !self.is_registered() {
-            return Some(0);
+            return;
         }
         let callbacks = &self.state.callbacks;
         callbacks
@@ -578,8 +594,6 @@ impl WindowsWindowInner {
             pressed_button,
             modifiers: current_modifiers(),
         }));
-
-        Some(0)
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -756,6 +770,9 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.should_suppress_promoted_pen_mouse() {
+            return Some(0);
+        }
         self.clear_pending_capture_cancel();
         // SAFETY: The receiving HWND belongs to this UI thread.
         unsafe { SetCapture(handle) };
@@ -804,6 +821,9 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.should_suppress_promoted_pen_mouse() {
+            return Some(0);
+        }
         const BUTTONS: MODIFIERKEYS_FLAGS = MODIFIERKEYS_FLAGS(
             MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0 | MK_XBUTTON1.0 | MK_XBUTTON2.0,
         );
@@ -2109,6 +2129,125 @@ impl WindowsWindowInner {
         None
     }
 
+    fn cancel_pen(&self) {
+        let actions = self.state.pen.borrow_mut().cancel_active();
+        self.dispatch_pen_cancel(actions);
+    }
+
+    fn dispatch_pen_cancel(&self, actions: smallvec::SmallVec<[pen::PenAction; 4]>) {
+        for action in actions {
+            match action {
+                pen::PenAction::Up {
+                    button, position, ..
+                } => {
+                    self.dispatch_mouse_up(button, position);
+                }
+                pen::PenAction::Exit { pressed_button, .. } => {
+                    self.finish_mouse_exit(pressed_button);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_pointer_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
+        let pointer_id = u32::from(wparam.loword());
+        if msg == WM_POINTERCAPTURECHANGED {
+            let actions = self.state.pen.borrow_mut().handle_event(
+                msg,
+                pointer_id,
+                &POINTER_INFO::default(),
+                Point::default(),
+                self.state.hovered.get(),
+            );
+            if actions.is_empty() {
+                return None;
+            }
+            self.dispatch_pen_cancel(actions);
+            return Some(0);
+        }
+
+        let mut pointer_type = POINTER_INPUT_TYPE::default();
+        // SAFETY: Queries the type of the pointer associated with the current WM_POINTER* message.
+        if unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_err()
+            || pointer_type != PT_PEN
+        {
+            return None;
+        }
+        let mut info = POINTER_INFO::default();
+        // SAFETY: Queries pointer metadata for the validated pointer id.
+        if unsafe { GetPointerInfo(pointer_id, &mut info) }.is_err() {
+            return None;
+        }
+        let mut client_point = info.ptPixelLocation;
+        // SAFETY: Converts the pointer's screen coordinates into this live HWND's client space.
+        if !unsafe { ScreenToClient(handle, &mut client_point) }.as_bool() {
+            return None;
+        }
+        let scale_factor = self.state.scale_factor.get();
+        let position = logical_point(client_point.x as f32, client_point.y as f32, scale_factor);
+        let modifiers = client_modifiers(info.dwKeyStates as u16);
+        let actions = self.state.pen.borrow_mut().handle_event(
+            msg,
+            pointer_id,
+            &info,
+            position,
+            self.state.hovered.get(),
+        );
+        for action in actions {
+            match action {
+                pen::PenAction::Move {
+                    position,
+                    pressed_button,
+                } => {
+                    self.mark_hovered();
+                    self.restore_cursor_after_hide();
+                    self.state.mouse_position.set(position);
+                    self.state
+                        .callbacks
+                        .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button,
+                            modifiers,
+                        }));
+                }
+                pen::PenAction::Down { button, position } => {
+                    self.clear_pending_capture_cancel();
+                    self.mark_hovered();
+                    self.end_composition_on_press(handle);
+                    self.state.mouse_position.set(position);
+                    let physical_point =
+                        point(DevicePixels(client_point.x), DevicePixels(client_point.y));
+                    let click_count = self.count_click(button, physical_point);
+                    self.state
+                        .callbacks
+                        .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                            button,
+                            position,
+                            modifiers,
+                            click_count,
+                            first_mouse: false,
+                        }));
+                }
+                pen::PenAction::Up {
+                    button,
+                    position,
+                    canceled,
+                } => {
+                    if canceled {
+                        self.dispatch_mouse_up(button, position);
+                    } else {
+                        self.mouse_up(handle, button, client_point, None);
+                    }
+                }
+                pen::PenAction::Exit { pressed_button, .. } => {
+                    self.finish_mouse_exit(pressed_button);
+                }
+            }
+        }
+        Some(0)
+    }
+
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
         let Some(_guard) = self.resources.draw_coordinator.try_begin_draw() else {
@@ -2228,6 +2367,10 @@ impl WindowsWindowInner {
                 .log_err()
             };
         }
+        self.mark_hovered();
+    }
+
+    fn mark_hovered(&self) {
         self.state.mouse_exit_sent.set(false);
         if !self.state.hovered.replace(true) {
             let callbacks = &self.state.callbacks;
