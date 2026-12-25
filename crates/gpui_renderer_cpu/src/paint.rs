@@ -222,7 +222,7 @@ struct Place {
 
 impl Strips {
     /// How many backgrounds are remembered.
-    const MOST: usize = 8;
+    const MOST: usize = 64;
 
     fn get(&mut self, place: Place) -> &mut [Option<Strip>; 4] {
         match self.0.iter().position(|(other, _)| *other == place) {
@@ -382,5 +382,41 @@ mod tests {
         };
         assert_eq!(fill_others(Strips::MOST - 1), MARK);
         assert_ne!(fill_others(Strips::MOST), MARK);
+    }
+
+    #[test]
+    fn sixteen_distinct_horizontal_gradients_stay_cached() {
+        const MARK: u32 = 0x1234_5678;
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let fill = |strips: &mut Strips, index: usize| {
+            let (mut row, mut ramps) = ([0; 32], Ramps::default());
+            let gradient = linear_gradient(
+                90.0,
+                linear_color_stop(black(), 0.0),
+                linear_color_stop(white(), 0.25 + index as f32 * 0.03),
+            );
+            let mut paint = BackgroundPaint::new(&gradient, &bounds, area, strips, &mut ramps);
+            paint.fill(&mut row, 0, 0);
+            row[0]
+        };
+        let mut strips = Strips::default();
+        assert_ne!(fill(&mut strips, 0), MARK);
+        let Some(Strip::Opaque(pixels)) = &mut strips.0[0].1[0] else {
+            panic!("the first row is not cached");
+        };
+        pixels[0] = MARK;
+        for index in 1..16 {
+            assert_ne!(fill(&mut strips, index), MARK, "index {index}");
+        }
+        assert_eq!(fill(&mut strips, 0), MARK);
     }
 }
