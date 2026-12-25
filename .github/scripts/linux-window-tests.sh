@@ -88,7 +88,7 @@ for attempt in {1..100}; do
             export GPUI_TEST_WINDOW_MANAGER=1
             run_tests
             for window in tiled floating; do
-                GPUI_TEST_SWAY_WINDOW=$window cargo test "${backend[@]}" isolated_sway -- --ignored
+                GPUI_TEST_SWAY_WINDOW=$window cargo test "${backend[@]}" isolated_sway -- --ignored --test-threads=1
             done
             exit
         fi

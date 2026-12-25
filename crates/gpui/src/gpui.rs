@@ -272,7 +272,7 @@ pub use interactive::{
     KeyDownEvent, KeyEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LongPressEvent,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseEvent,
     MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, NavigationDirection,
-    PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent, ScrollSource,
+    PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TextDrag,
     TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 #[doc(hidden)]
