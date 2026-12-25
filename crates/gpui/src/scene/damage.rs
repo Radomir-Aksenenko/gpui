@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
+    ops::Range,
 };
 
 use gpui_util::collections::FxHasher;
@@ -87,7 +88,114 @@ impl DamageRegion {
             bottom: self.bottom.min(other.bottom),
         }
     }
+}
 
+/// A 1px-padded damage rectangle in floating-point device coordinates for culling primitives.
+#[derive(Copy, Clone, Debug)]
+pub struct DamageRect {
+    /// The padded left edge.
+    pub left: f32,
+    /// The padded top edge.
+    pub top: f32,
+    /// The padded right edge.
+    pub right: f32,
+    /// The padded bottom edge.
+    pub bottom: f32,
+}
+
+impl DamageRect {
+    /// Builds a padded damage rectangle from an `(x, y, width, height)` scissor tuple.
+    pub fn from_scissor((x, y, w, h): (u32, u32, u32, u32)) -> Self {
+        Self {
+            left: x as f32 - 1.0,
+            top: y as f32 - 1.0,
+            right: x.saturating_add(w) as f32 + 1.0,
+            bottom: y.saturating_add(h) as f32 + 1.0,
+        }
+    }
+
+    /// Builds a padded damage rectangle from device-pixel bounds.
+    pub fn from_device_bounds(bounds: Bounds<DevicePixels>) -> Self {
+        Self {
+            left: bounds.origin.x.0 as f32 - 1.0,
+            top: bounds.origin.y.0 as f32 - 1.0,
+            right: (bounds.origin.x.0 + bounds.size.width.0) as f32 + 1.0,
+            bottom: (bounds.origin.y.0 + bounds.size.height.0) as f32 + 1.0,
+        }
+    }
+
+    /// Whether `bounds` clipped by `content_mask` intersects this damage rectangle.
+    #[inline]
+    pub fn intersects_clipped(
+        self,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: &ContentMask<ScaledPixels>,
+    ) -> bool {
+        if bounds.origin.y.0 >= self.bottom
+            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
+            || bounds.origin.x.0 >= self.right
+            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
+        {
+            return false;
+        }
+        let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
+        let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
+        let right = (bounds.origin.x.0 + bounds.size.width.0)
+            .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+            .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
+        right > left
+            && bottom > top
+            && right > self.left
+            && left < self.right
+            && bottom > self.top
+            && top < self.bottom
+    }
+}
+
+/// Whether `bounds` clipped by `content_mask` intersects `damage`, or `true` when undamaged.
+#[inline]
+pub fn damage_intersects_clipped(
+    damage: Option<DamageRect>,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+) -> bool {
+    match damage {
+        Some(rect) => rect.intersects_clipped(bounds, content_mask),
+        None => true,
+    }
+}
+
+/// Invokes `draw` for each contiguous sub-range of `range` whose items satisfy `is_visible`,
+/// or once for the entire `range` when `damage` is `None`.
+pub fn for_each_visible_run<T>(
+    items: &[T],
+    range: Range<usize>,
+    damage: Option<DamageRect>,
+    mut is_visible: impl FnMut(&T) -> bool,
+    mut draw: impl FnMut(Range<usize>),
+) {
+    if range.is_empty() {
+        return;
+    }
+    if damage.is_none() {
+        draw(range);
+        return;
+    }
+    let mut run_start: Option<usize> = None;
+    for index in range.clone() {
+        if is_visible(&items[index]) {
+            run_start.get_or_insert(index);
+        } else if let Some(start) = run_start.take() {
+            draw(start..index);
+        }
+    }
+    if let Some(start) = run_start {
+        draw(start..range.end);
+    }
+}
+
+impl DamageRegion {
     /// How many pixels a region covers that isn't empty and was clipped to the target.
     pub fn area(self) -> i64 {
         (i64::from(self.right) - i64::from(self.left))

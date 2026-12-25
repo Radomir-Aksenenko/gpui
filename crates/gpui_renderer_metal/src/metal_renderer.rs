@@ -4,8 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, damage_intersects_clipped, for_each_visible_run,
+    quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CFType, CGSize};
@@ -1986,91 +1987,6 @@ fn ycbcr_to_rgb(image_buffer: &CVImageBuffer) -> [[f32; 4]; 4] {
             [1.4020, -0.7141, 0.0, 0.0],
             [-0.7010, 0.5291, -0.8860, 1.0],
         ]
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-struct DamageRect {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-impl DamageRect {
-    fn from_device_bounds(bounds: Bounds<DevicePixels>) -> Self {
-        Self {
-            left: bounds.origin.x.0 as f32 - 1.0,
-            top: bounds.origin.y.0 as f32 - 1.0,
-            right: (bounds.origin.x.0 + bounds.size.width.0) as f32 + 1.0,
-            bottom: (bounds.origin.y.0 + bounds.size.height.0) as f32 + 1.0,
-        }
-    }
-
-    #[inline]
-    fn intersects_clipped(
-        self,
-        bounds: Bounds<ScaledPixels>,
-        content_mask: &gpui::ContentMask<ScaledPixels>,
-    ) -> bool {
-        if bounds.origin.y.0 >= self.bottom
-            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
-            || bounds.origin.x.0 >= self.right
-            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
-        {
-            return false;
-        }
-        let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
-        let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
-        let right = (bounds.origin.x.0 + bounds.size.width.0)
-            .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
-        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
-            .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
-        right > left
-            && bottom > top
-            && right > self.left
-            && left < self.right
-            && bottom > self.top
-            && top < self.bottom
-    }
-}
-
-#[inline]
-fn damage_intersects_clipped(
-    damage: Option<DamageRect>,
-    bounds: Bounds<ScaledPixels>,
-    content_mask: &gpui::ContentMask<ScaledPixels>,
-) -> bool {
-    match damage {
-        Some(rect) => rect.intersects_clipped(bounds, content_mask),
-        None => true,
-    }
-}
-
-fn for_each_visible_run<T>(
-    items: &[T],
-    range: Range<usize>,
-    damage: Option<DamageRect>,
-    mut is_visible: impl FnMut(&T) -> bool,
-    mut draw: impl FnMut(Range<usize>),
-) {
-    if range.is_empty() {
-        return;
-    }
-    if damage.is_none() {
-        draw(range);
-        return;
-    }
-    let mut run_start: Option<usize> = None;
-    for index in range.clone() {
-        if is_visible(&items[index]) {
-            run_start.get_or_insert(index);
-        } else if let Some(start) = run_start.take() {
-            draw(start..index);
-        }
-    }
-    if let Some(start) = run_start {
-        draw(start..range.end);
     }
 }
 
