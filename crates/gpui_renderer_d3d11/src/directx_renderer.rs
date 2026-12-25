@@ -519,7 +519,7 @@ impl D3D11Renderer {
         self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_range(&self.pipelines.quad_pipeline, 0, count)?;
+        self.draw_range(&self.pipelines.quad_pipeline, None, 0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
 
@@ -535,11 +535,11 @@ impl D3D11Renderer {
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
         self.clear_opaque_quads(&scene.quads, 0..count, scale, None)?;
-        self.draw_range(&self.pipelines.quad_pipeline, 0, count)?;
+        self.draw_range(&self.pipelines.quad_pipeline, None, 0, count)?;
         let cleared = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
-        self.draw_range(&self.pipelines.quad_pipeline, 0, count)?;
+        self.draw_range(&self.pipelines.quad_pipeline, None, 0, count)?;
         Ok((cleared, self.read_render_target(raw)?))
     }
 
@@ -1022,12 +1022,20 @@ impl D3D11Renderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    self.draw_range(&self.pipelines.shadow_pipeline, range.start, range.len())
-                }
+                PrimitiveBatch::Shadows(range) => self.draw_range(
+                    &self.pipelines.shadow_pipeline,
+                    None,
+                    range.start,
+                    range.len(),
+                ),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_range(&self.pipelines.quad_pipeline, range.start, range.len())
+                    self.draw_range(
+                        &self.pipelines.quad_pipeline,
+                        None,
+                        range.start,
+                        range.len(),
+                    )
                 }
                 PrimitiveBatch::Paths(range) => {
                     let mut result = Ok(());
@@ -1039,6 +1047,7 @@ impl D3D11Renderer {
                         |tiles| {
                             result = self.draw_range(
                                 &self.pipelines.path_tile_pipeline,
+                                None,
                                 tiles.start,
                                 tiles.len(),
                             )
@@ -1046,24 +1055,27 @@ impl D3D11Renderer {
                     );
                     result
                 }
-                PrimitiveBatch::Underlines(range) => {
-                    self.draw_range(&self.pipelines.underline_pipeline, range.start, range.len())
-                }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_sprites(
+                PrimitiveBatch::Underlines(range) => self.draw_range(
+                    &self.pipelines.underline_pipeline,
+                    None,
+                    range.start,
+                    range.len(),
+                ),
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_range(
                     &self.pipelines.mono_sprites,
-                    texture_id,
+                    Some(texture_id),
                     range.start,
                     range.len(),
                 ),
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => self.draw_sprites(
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => self.draw_range(
                     &self.pipelines.subpixel_sprites,
-                    texture_id,
+                    Some(texture_id),
                     range.start,
                     range.len(),
                 ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_sprites(
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_range(
                     &self.pipelines.poly_sprites,
-                    texture_id,
+                    Some(texture_id),
                     range.start,
                     range.len(),
                 ),
@@ -1532,26 +1544,10 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_range<T>(&self, pipeline: &PipelineState<T>, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_sprites<T>(
+    fn draw_range<T>(
         &self,
         pipeline: &PipelineState<T>,
-        texture_id: AtlasTextureId,
+        texture_id: Option<AtlasTextureId>,
         start: usize,
         len: usize,
     ) -> Result<()> {
@@ -1559,17 +1555,22 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
+        let texture_view = match texture_id {
+            Some(id) => Some(match self.atlas.get_texture_view(id) {
+                Some(view) => view,
+                None => return Ok(()),
+            }),
+            None => None,
         };
-        pipeline.draw_range_with_texture(
+        pipeline.draw_range(
             &devices.device_context,
-            &texture_view,
+            texture_view
+                .as_ref()
+                .map(|view| (view.as_slice(), slice::from_ref(&self.globals.sampler))),
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
         )
@@ -1710,26 +1711,27 @@ impl DirectXResources {
 
 impl DirectXRenderPipelines {
     fn new(device: &ID3D11Device) -> Result<Self> {
+        let alpha_blend = create_blend_state(device, BlendMode::Alpha)?;
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
-            create_blend_state(device)?,
+            alpha_blend.clone(),
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
-            create_blend_state(device)?,
+            alpha_blend.clone(),
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            alpha_blend.clone(),
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
@@ -1738,28 +1740,28 @@ impl DirectXRenderPipelines {
             "underline_pipeline",
             ShaderModule::Underline,
             4,
-            create_blend_state(device)?,
+            alpha_blend.clone(),
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
-            create_blend_state(device)?,
+            alpha_blend.clone(),
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
             ShaderModule::SubpixelSprite,
             512,
-            create_blend_state_for_subpixel_rendering(device)?,
+            create_blend_state(device, BlendMode::Subpixel)?,
         )?;
         let poly_sprites = PipelineState::new(
             device,
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            alpha_blend,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
@@ -1988,6 +1990,10 @@ impl<T> PipelineState<T> {
     fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
+        texture: Option<(
+            &[Option<ID3D11ShaderResourceView>],
+            &[Option<ID3D11SamplerState>],
+        )>,
         batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
@@ -2003,40 +2009,19 @@ impl<T> PipelineState<T> {
             &self.blend_state,
             &self.depth_stencil_state,
         );
+        // SAFETY: `ensure_range` verified the instance range and the bound views live for this call.
         unsafe {
+            if let Some((texture, sampler)) = texture {
+                device_context.PSSetSamplers(0, Some(sampler));
+                device_context.VSSetShaderResources(0, Some(texture));
+                device_context.PSSetShaderResources(0, Some(texture));
+            }
             device_context.DrawInstanced(4, instance_count, 0, 0);
-        }
-        Ok(())
-    }
-
-    fn draw_range_with_texture(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        texture: &[Option<ID3D11ShaderResourceView>],
-        batch_params_buffer: &ID3D11Buffer,
-        sampler: &[Option<ID3D11SamplerState>],
-        first_instance: u32,
-        instance_count: u32,
-    ) -> Result<()> {
-        self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-            let unbound = [None];
-            device_context.VSSetShaderResources(0, Some(&unbound));
-            device_context.PSSetShaderResources(0, Some(&unbound));
+            if texture.is_some() {
+                let unbound = [None];
+                device_context.VSSetShaderResources(0, Some(&unbound));
+                device_context.PSSetShaderResources(0, Some(&unbound));
+            }
         }
         Ok(())
     }
@@ -2085,7 +2070,7 @@ impl OpaqueQuadPipeline {
             fragment,
             gradient_vertex,
             gradient_fragment,
-            blend_state: create_opaque_blend_state(device)?,
+            blend_state: create_blend_state(device, BlendMode::Opaque)?,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
         })
     }
@@ -2380,41 +2365,53 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
     state.context("Creating rasterizer state returned no state")
 }
 
-// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
-#[inline]
-fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
+enum BlendMode {
+    Alpha,
+    Opaque,
+    Subpixel,
 }
 
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
-fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_blend_state(device: &ID3D11Device, mode: BlendMode) -> Result<ID3D11BlendState> {
+    let (enable, src, dest, src_alpha, dest_alpha) = match mode {
+        BlendMode::Alpha => (
+            true,
+            D3D11_BLEND_SRC_ALPHA,
+            D3D11_BLEND_INV_SRC_ALPHA,
+            D3D11_BLEND_ONE,
+            D3D11_BLEND_INV_SRC_ALPHA,
+        ),
+        BlendMode::Opaque => (
+            false,
+            D3D11_BLEND_ONE,
+            D3D11_BLEND_ZERO,
+            D3D11_BLEND_ONE,
+            D3D11_BLEND_ZERO,
+        ),
+        // Opaque pixels stay opaque, and an effect that cleared the frame can place the text.
+        BlendMode::Subpixel => (
+            true,
+            D3D11_BLEND_SRC1_COLOR,
+            D3D11_BLEND_INV_SRC1_COLOR,
+            D3D11_BLEND_SRC1_ALPHA,
+            D3D11_BLEND_INV_SRC1_ALPHA,
+        ),
+    };
     let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = false.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
+    let rt = &mut desc.RenderTarget[0];
+    rt.BlendEnable = enable.into();
+    rt.SrcBlend = src;
+    rt.DestBlend = dest;
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = src_alpha;
+    rt.DestBlendAlpha = dest_alpha;
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut state = None;
+    // SAFETY: the descriptor and output slot are valid for the duration of the call.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    state.context("Creating blend state returned no state")
 }
 
 #[inline]
@@ -2441,26 +2438,6 @@ fn create_depth_stencil_state(
     unsafe {
         let mut state = None;
         device.CreateDepthStencilState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
-fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC1_COLOR;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
-    // Opaque pixels stay opaque, and an effect that cleared the frame can place the text.
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_SRC1_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
 }
