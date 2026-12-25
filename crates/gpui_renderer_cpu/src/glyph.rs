@@ -241,7 +241,7 @@ fn reaches(
     transformation: &TransformationMatrix,
     region: DamageRegion,
 ) -> bool {
-    let Bounds { origin, size } = transformed_bounds(transformation, *bounds);
+    let Bounds { origin, size } = transformation.transform_bounds(*bounds);
     let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
     left <= region.right as f32
         && top <= region.bottom as f32
@@ -271,7 +271,7 @@ fn place<'a, T: GlyphTexel>(
     region: DamageRegion,
     buffer: &'a mut Vec<T>,
 ) -> Option<(DamageRegion, Tile<'a, T>)> {
-    let transformed = transformed_bounds(transformation, *bounds);
+    let transformed = transformation.transform_bounds(*bounds);
     let area = covered(&transformed, mask, region);
     if area.is_empty() {
         return None;
@@ -496,42 +496,6 @@ fn columns_inside(corners: &[[i64; 2]; 4], y: i32) -> Range<i32> {
         end = end.max(column);
     }
     start..end
-}
-
-/// Whether a sprite with this transformation is drawn where its bounds are.
-#[inline(always)]
-pub(crate) fn is_unit(matrix: &TransformationMatrix) -> bool {
-    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
-    let [tx, ty] = matrix.translation;
-    // As integers, all six numbers are compared at once.
-    [xx, xy, yx, yy, tx, ty].map(f32::to_bits) == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits)
-}
-
-pub(crate) fn transformed_bounds(
-    matrix: &TransformationMatrix,
-    bounds: Bounds<ScaledPixels>,
-) -> Bounds<ScaledPixels> {
-    if is_unit(matrix) {
-        return bounds;
-    }
-    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
-    let [tx, ty] = matrix.translation;
-    let [first, rest @ ..] = [
-        bounds.origin,
-        bounds.top_right(),
-        bounds.bottom_left(),
-        bounds.bottom_right(),
-    ]
-    .map(|p| {
-        gpui::point(
-            ScaledPixels(xx * p.x.0 + xy * p.y.0 + tx),
-            ScaledPixels(yx * p.x.0 + yy * p.y.0 + ty),
-        )
-    });
-    Bounds::from_corners(
-        rest.iter().fold(first, |min, p| min.min(p)),
-        rest.iter().fold(first, |max, p| max.max(p)),
-    )
 }
 
 #[cfg(test)]

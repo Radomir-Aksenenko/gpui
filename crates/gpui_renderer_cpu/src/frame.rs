@@ -20,7 +20,7 @@ use gpui::{
 use crate::{
     Canvas, DamageRegion,
     atlas::Tiles,
-    glyph::{Glyphs, transformed_bounds},
+    glyph::Glyphs,
     gradient::Ramps,
     image,
     paint::Strips,
@@ -65,16 +65,12 @@ pub(crate) struct Plan {
     pub(crate) rows: usize,
 }
 
-fn pixels(region: &DamageRegion) -> i64 {
-    i64::from(region.right - region.left) * i64::from(region.bottom - region.top)
-}
-
 impl Plan {
     pub(crate) fn new(regions: &[DamageRegion]) -> Self {
         static THREADS: LazyLock<usize> = LazyLock::new(|| {
             thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
         });
-        let pixels: i64 = regions.iter().map(pixels).sum();
+        let pixels: i64 = regions.iter().copied().map(DamageRegion::area).sum();
         let threads = if pixels < LARGE { 1 } else { *THREADS };
         let rows = match threads {
             1 if pixels < HUGE => usize::MAX,
@@ -338,13 +334,13 @@ impl<'a> Batches<'a> {
                 PrimitiveBatch::MonochromeSprites { range, .. } => {
                     let sprites = &scene.monochrome_sprites[range];
                     batches.push(sprites, Primitives::MonochromeSprites, |sprite| {
-                        transformed_bounds(&sprite.transformation, sprite.bounds)
+                        sprite.transformation.transform_bounds(sprite.bounds)
                     });
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
                     let sprites = &scene.subpixel_sprites[range];
                     batches.push(sprites, Primitives::SubpixelSprites, |sprite| {
-                        transformed_bounds(&sprite.transformation, sprite.bounds)
+                        sprite.transformation.transform_bounds(sprite.bounds)
                     });
                 }
                 PrimitiveBatch::PolychromeSprites { range, .. } => {
@@ -434,13 +430,16 @@ fn without_covers<'a>(
         let mut at = 0;
         while at < parts.len() && parts.len() < MOST_PARTS {
             let hidden = parts[at].intersect(cover.inside);
-            if hidden.is_empty() || pixels(&hidden) < COVERED {
+            if hidden.area() < COVERED {
                 at += 1;
                 continue;
             }
             let part = parts.swap_remove(at);
-            let around = around(part, hidden).into_iter();
-            parts.extend(around.filter(|part| !part.is_empty()));
+            parts.extend(
+                part.around(hidden)
+                    .into_iter()
+                    .filter(|part| !part.is_empty()),
+            );
         }
     }
     parts
@@ -455,16 +454,6 @@ pub(crate) struct Painter {
     ramps: Ramps,
     shadows: Shadows,
     paths: Paths,
-}
-
-/// What is left of `part` above, below and on both sides of `inside`.
-pub(crate) fn around(part: DamageRegion, inside: DamageRegion) -> [DamageRegion; 4] {
-    let DamageRegion { top, bottom, .. } = inside;
-    let [mut above, mut below, mut left, mut right] = [part; 4];
-    (above.bottom, below.top) = (top, bottom);
-    (left.top, left.right, left.bottom) = (top, inside.left, bottom);
-    (right.top, right.left, right.bottom) = (top, inside.right, bottom);
-    [above, below, left, right]
 }
 
 impl Painter {
@@ -483,7 +472,7 @@ impl Painter {
             let cover = frame.batches.last_opaque_cover(part);
             match self.opaque_image(frame, part) {
                 Some((image, inside)) if cover < Some(image) => {
-                    for part in around(part, inside) {
+                    for part in part.around(inside) {
                         if !part.is_empty() {
                             let cover = frame.batches.last_opaque_cover(part);
                             self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
@@ -505,8 +494,8 @@ impl Painter {
         frame: &Frame<'_>,
         part: DamageRegion,
     ) -> Option<((usize, usize), DamageRegion)> {
-        let mut most = HIDDEN.max(pixels(&part) / 2);
-        if pixels(&part) < most {
+        let mut most = HIDDEN.max(part.area() / 2);
+        if part.area() < most {
             return None;
         }
         let mut largest = None;
@@ -520,10 +509,9 @@ impl Painter {
             for (sprite_index, sprite) in sprites.iter().enumerate() {
                 let hidden = image::opaque_part(sprite, frame.tiles, &mut self.shapes, part);
                 if let Some(hidden) = hidden
-                    && !hidden.is_empty()
-                    && pixels(&hidden) >= most
+                    && hidden.area() >= most
                 {
-                    most = pixels(&hidden);
+                    most = hidden.area();
                     largest = Some(((index, sprite_index), hidden));
                 }
             }
@@ -549,8 +537,7 @@ impl Painter {
             let mut add = |index, inside: Option<DamageRegion>| {
                 if let Some(inside) = inside
                     && (number, index) > place
-                    && !inside.is_empty()
-                    && pixels(&inside) >= COVERED
+                    && inside.area() >= COVERED
                 {
                     covers.push(Cover {
                         batch: number,
@@ -593,7 +580,7 @@ impl Painter {
         area: DamageRegion,
         part: DamageRegion,
     ) -> Vec<DamageRegion> {
-        if area.is_empty() || pixels(&area) < COSTLY {
+        if area.area() < COSTLY {
             return vec![area];
         }
         let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
@@ -612,7 +599,7 @@ impl Painter {
         part: DamageRegion,
     ) -> DamageRegion {
         let area = covered(&shadow.bounds, &shadow.content_mask, part);
-        if area.is_empty() || pixels(&area) < COVERED {
+        if area.area() < COVERED {
             return DamageRegion::default();
         }
         let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
@@ -621,7 +608,7 @@ impl Painter {
             .filter(|cover| (cover.batch, cover.index) > place)
             .map(|cover| cover.inside.intersect(area))
             .filter(|hidden| !hidden.is_empty())
-            .max_by_key(pixels)
+            .max_by_key(|hidden| hidden.area())
             .unwrap_or_default()
     }
 

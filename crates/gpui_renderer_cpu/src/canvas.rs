@@ -108,12 +108,7 @@ impl<'a> Canvas<'a> {
 
     /// The part of `area` that is drawn into this canvas.
     pub(crate) fn cut(&self, area: DamageRegion) -> DamageRegion {
-        DamageRegion {
-            left: area.left.max(self.limit.left),
-            top: area.top.max(self.limit.top),
-            right: area.right.min(self.limit.right),
-            bottom: area.bottom.min(self.limit.bottom),
-        }
+        area.intersect(self.limit)
     }
 
     /// The size in device pixels.

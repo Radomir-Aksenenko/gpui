@@ -96,16 +96,10 @@ impl Paths {
             .tiles()
             .iter()
             .map(area_of)
-            .filter(|area| !area.is_empty())
-            .reduce(|one, other| DamageRegion {
-                left: one.left.min(other.left),
-                top: one.top.min(other.top),
-                right: one.right.max(other.right),
-                bottom: one.bottom.max(other.bottom),
-            });
-        let Some(visible) = visible else {
+            .fold(DamageRegion::default(), DamageRegion::union);
+        if visible.is_empty() {
             return;
-        };
+        }
         let mut fill = BackgroundPaint::new(&paint.color, &paint.bounds, visible, strips, ramps);
         let is_even_odd = paint.even_odd.as_bool();
         for tile in path.tiles() {

@@ -1080,3 +1080,71 @@ fn a_grid_of_images_moves_by_almost_two_rows() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_primitive_key_and_damage_region_cutouts_distinguish_every_field() {
+    let rect = |[left, top, right, bottom]: [i32; 4]| DamageRegion {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let [outer, empty] = [rect([10, 20, 100, 80]), rect([10, 12, 5, 8])];
+    assert_eq!((outer.area(), empty.area()), (5400, 0));
+    assert_eq!((outer.union(empty), empty.union(outer)), (outer, outer));
+    assert_eq!(outer.union(rect([0, 30, 50, 90])), rect([0, 20, 100, 90]));
+    let expected = [
+        [10, 20, 100, 35],
+        [10, 60, 100, 80],
+        [10, 35, 25, 60],
+        [70, 35, 100, 60],
+    ];
+    assert_eq!(outer.around(rect([25, 35, 70, 60])), expected.map(rect));
+    assert!(outer.around(outer).into_iter().all(|s| s.is_empty()));
+
+    let [mono, sub] = [
+        gpui::AtlasTextureKind::Monochrome,
+        gpui::AtlasTextureKind::Subpixel,
+    ];
+    let tile = |kind, h| AtlasTile {
+        texture_id: gpui::AtlasTextureId { index: 1, kind },
+        tile_id: TileId(7),
+        padding: 1,
+        bounds: Bounds::new(point(2.into(), 3.into()), size(8.into(), DevicePixels(h))),
+    };
+    let b = bounds(4.0, 12.0, 20.0, 16.0);
+    assert_eq!(
+        PrimitiveKey::new(1).shifted_bounds(&bounds(4.0, 20.0, 20.0, 16.0), -8.0),
+        PrimitiveKey::new(1).bounds(&b)
+    );
+    let sample = |k: u64, dy: f32, bx: f32, a: f32, c: f32, e: f32, t, ty: f32, x| {
+        let m = TransformationMatrix {
+            rotation_scale: [[1.0, 0.25], [-0.25, 2.0]],
+            translation: [3.0, ty],
+        };
+        PrimitiveKey::new(k)
+            .bounds(&bounds(bx, 12.0, 20.0, 16.0))
+            .shifted_bounds(&b, dy)
+            .color(&gpui::hsla(0.1, 0.2, 0.3, a))
+            .corners(&Corners::all(c.into()))
+            .edges(&Edges::all(e.into()))
+            .tile(&t)
+            .transformation(&m, x)
+            .finish()
+    };
+    let base = sample(2, -8.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 9), -5.0, 9);
+    for variant in [
+        sample(3, -8.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 9), -5.0, 9),
+        sample(2, -4.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 9), -5.0, 9),
+        sample(2, -8.0, 5.0, 0.4, 2.0, 3.0, tile(mono, 9), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.5, 2.0, 3.0, tile(mono, 9), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 5.0, 3.0, tile(mono, 9), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 2.0, 6.0, tile(mono, 9), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 2.0, 3.0, tile(sub, 9), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 10), -5.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 9), -4.0, 9),
+        sample(2, -8.0, 4.0, 0.4, 2.0, 3.0, tile(mono, 9), -5.0, 10),
+    ] {
+        assert_ne!(variant, base);
+    }
+}

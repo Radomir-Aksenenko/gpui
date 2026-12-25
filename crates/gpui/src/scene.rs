@@ -17,7 +17,7 @@ pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 #[cfg(any(test, feature = "test-support"))]
 pub use composite::{CompositeImage, max_channel_delta};
 pub use damage::{
-    Damage, DamageRect, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS,
+    Damage, DamageRect, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS, PrimitiveKey,
     clamp_scissor_bounds, damage_intersects_clipped, for_each_visible_run,
 };
 pub use group_targets::{GroupTarget, GroupTargetFrame, GroupTargetPool, group_target_extent};
