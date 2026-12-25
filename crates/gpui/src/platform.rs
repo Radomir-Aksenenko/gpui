@@ -2578,6 +2578,14 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(i32::MAX)
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2586,9 +2594,24 @@ pub trait AtlasBackend {
         bytes: &[u8],
     ) -> Result<AtlasTile>;
 
+    fn share_image(
+        &mut self,
+        _size: Size<DevicePixels>,
+        _pixels: &Arc<Vec<u8>>,
+        _is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        Ok(None)
+    }
+
     fn remove(&mut self, tile: AtlasTile);
 
+    fn flush_removed(&mut self) {}
+
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
+
+    fn trim(&mut self) {}
+
+    fn release_spare_textures(&mut self) {}
 }
 
 #[doc(hidden)]
@@ -2631,15 +2654,33 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    pub fn max_texture_dimension(&self) -> DevicePixels
+    where
+        Backend: AtlasBackend,
+    {
+        self.backend.max_texture_dimension()
+    }
+
+    pub fn release_spare_textures(&mut self)
+    where
+        Backend: AtlasBackend,
+    {
+        self.backend.release_spare_textures();
+    }
+
     /// Keep room for scrolling through full pages, but release a gallery's
     /// high-water allocation once the smaller working set has settled.
-    pub fn trim_tile_index(&mut self) {
+    pub fn trim_tile_index(&mut self)
+    where
+        Backend: AtlasBackend,
+    {
         let used = self.tiles_by_key.len();
         crate::buffer_retention::shrink_map(
             &mut self.tiles_by_key,
             &mut self.tile_index_retention,
             used,
         );
+        self.backend.trim();
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -2669,19 +2710,26 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         Ok(entry.map(|entry| entry.tile))
     }
 
-    /// The tile of an image. If it isn't cached yet, that is the one that `insert` returns.
-    pub fn insert_image_with(
+    /// The tile of an image, shared with `pixels` when the backend supports it.
+    pub fn share_image(
         &mut self,
         key: RenderImageParams,
-        insert: impl FnOnce(&mut Backend) -> Result<Option<AtlasTile>>,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
     ) -> Result<Option<AtlasTile>> {
+        if !self.backend.is_available() {
+            return Ok(None);
+        }
         match self.tiles_by_key.entry(key.into()) {
             Entry::Occupied(entry) => Ok(Some(entry.get().tile)),
             Entry::Vacant(entry) => {
-                let tile = insert(&mut self.backend)?;
+                let tile = self.backend.share_image(size, pixels, is_premultiplied)?;
                 if let Some(tile) = tile {
-                    let svg_size = None;
-                    entry.insert(AtlasEntry { tile, svg_size });
+                    entry.insert(AtlasEntry {
+                        tile,
+                        svg_size: None,
+                    });
                 }
                 Ok(tile)
             }
@@ -2703,6 +2751,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: impl FnOnce() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>)>>,
     ) -> Result<Option<AtlasEntry>> {
+        if !self.backend.is_available() {
+            return Ok(None);
+        }
         match self.tiles_by_key.entry(key) {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
@@ -2726,14 +2777,17 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
             }
+            self.backend.flush_removed();
         }
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
+        let mut removed = false;
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, entry| {
             if predicate(key) {
+                removed = true;
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
                 backend.remove(entry.tile);
                 false
@@ -2744,11 +2798,110 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if removed_glyph {
             self.glyphs_invalidated.mark();
         }
+        if removed {
+            backend.flush_removed();
+        }
     }
 
     pub fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.backend.texture_bytes(texture_id)
     }
+}
+
+/// Implements [`PlatformAtlas`] for a wrapper with `state: RefCell<AtlasState<_>>` and
+/// `glyphs_invalidated: AtlasInvalidationFlag`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_platform_atlas {
+    ($atlas:ty) => {
+        $crate::impl_platform_atlas!(@body $atlas,
+            fn remove(&self, key: &$crate::AtlasKey) {
+                self.state.borrow_mut().remove(key);
+            }
+            fn remove_where(&self, predicate: &mut dyn FnMut(&$crate::AtlasKey) -> bool) {
+                self.state.borrow_mut().remove_where(predicate);
+            }
+        );
+    };
+    ($atlas:ty, with_contains) => {
+        $crate::impl_platform_atlas!(@body $atlas,
+            fn remove(&self, key: &$crate::AtlasKey) {
+                self.state.borrow_mut().remove(key);
+            }
+            fn remove_where(&self, predicate: &mut dyn FnMut(&$crate::AtlasKey) -> bool) {
+                self.state.borrow_mut().remove_where(predicate);
+            }
+            #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+            fn contains(&self, key: &$crate::AtlasKey) -> bool {
+                self.state.borrow().contains(key)
+            }
+        );
+    };
+    ($atlas:ty, remove_with = $remove_with:ident) => {
+        $crate::impl_platform_atlas!(@body $atlas,
+            fn remove(&self, key: &$crate::AtlasKey) {
+                self.$remove_with("remove", |state| state.remove(key));
+            }
+            fn remove_where(&self, predicate: &mut dyn FnMut(&$crate::AtlasKey) -> bool) {
+                self.$remove_with("remove_where", |state| state.remove_where(predicate));
+            }
+        );
+    };
+    (@body $atlas:ty, $($extra_methods:item)+) => {
+        impl $crate::PlatformAtlas for $atlas {
+            fn max_texture_dimension(&self) -> $crate::DevicePixels {
+                self.state.borrow().max_texture_dimension()
+            }
+
+            fn get_or_insert_with<'a>(
+                &self,
+                key: $crate::AtlasKey,
+                build: &mut dyn FnMut() -> $crate::Result<
+                    Option<($crate::Size<$crate::DevicePixels>, ::std::borrow::Cow<'a, [u8]>)>,
+                >,
+            ) -> $crate::Result<Option<$crate::AtlasTile>> {
+                self.state.borrow_mut().get_or_insert_with(key, build)
+            }
+
+            fn get_or_insert_svg_with(
+                &self,
+                key: $crate::RenderSvgParams,
+                build: &mut dyn FnMut() -> $crate::Result<Option<$crate::SvgAlphaMask>>,
+            ) -> $crate::Result<Option<$crate::AtlasEntry>> {
+                self.state.borrow_mut().get_or_insert_svg_with(key, build)
+            }
+
+            fn share_image(
+                &self,
+                key: $crate::RenderImageParams,
+                size: $crate::Size<$crate::DevicePixels>,
+                pixels: &::std::sync::Arc<Vec<u8>>,
+                is_premultiplied: bool,
+            ) -> $crate::Result<Option<$crate::AtlasTile>> {
+                self.state
+                    .borrow_mut()
+                    .share_image(key, size, pixels, is_premultiplied)
+            }
+
+            $($extra_methods)+
+
+            fn texture_bytes(&self, texture_id: $crate::AtlasTextureId) -> usize {
+                self.state.borrow().texture_bytes(texture_id)
+            }
+
+            fn trim_tile_index(&self) {
+                self.state.borrow_mut().trim_tile_index();
+            }
+
+            fn release_spare_textures(&self) {
+                self.state.borrow_mut().release_spare_textures();
+            }
+
+            fn take_glyphs_invalidated(&self) -> bool {
+                self.glyphs_invalidated.take()
+            }
+        }
+    };
 }
 
 /// A sprite atlas for windows without a GPU. It hands out uniquely identified
@@ -2814,48 +2967,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
     }
 }
 
-impl PlatformAtlas for HeadlessAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
-    ) -> Result<Option<AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.borrow().contains(key)
-    }
-}
+crate::impl_platform_atlas!(HeadlessAtlas, with_contains);
 
 #[doc(hidden)]
 pub struct AtlasTextureList<T> {

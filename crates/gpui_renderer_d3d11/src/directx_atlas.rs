@@ -12,11 +12,10 @@ use windows::Win32::Graphics::{
 };
 
 use gpui::{
-    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState,
-    AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE,
-    DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, PlatformAtlas, Size,
-    atlas_texture_byte_size, is_dedicated_atlas_size, is_valid_atlas_tile_size,
-    validate_atlas_tile_upload,
+    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasPage, AtlasState, AtlasTextureId,
+    AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE, DevicePixels,
+    HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, Size, atlas_texture_byte_size,
+    is_dedicated_atlas_size, is_valid_atlas_tile_size, validate_atlas_tile_upload,
 };
 
 use crate::directx_devices::max_texture_dimension;
@@ -46,6 +45,7 @@ struct DirectXAtlasTextures {
     image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
     strip_bytes: Vec<u8>,
     last_image: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
+    slot_freed: bool,
 }
 
 struct DirectXAtlasTexture {
@@ -70,24 +70,12 @@ impl DirectXAtlas {
             image_strip: None,
             strip_bytes: Vec::new(),
             last_image: None,
+            slot_freed: false,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
             state: RefCell::new(state),
             glyphs_invalidated,
-        }
-    }
-
-    /// Runs `remove`, and destroys the textures that it emptied. D3D11 only destroys released
-    /// objects at the next flush or present, which may never come if the window went idle.
-    fn remove_tiles(&self, remove: impl FnOnce(&mut AtlasState<DirectXAtlasTextures>)) {
-        let mut state = self.state.borrow_mut();
-        let count = state.backend.storage.free_slot_count();
-        remove(&mut state);
-        if state.backend.storage.free_slot_count() > count {
-            // SAFETY: the immediate context is alive and only used on this thread. A flush
-            // submits what it recorded and leaves the bound state alone.
-            unsafe { state.backend.device_context.Flush() };
         }
     }
 
@@ -135,55 +123,17 @@ impl DirectXAtlas {
             textures.changes = AtlasChanges::Everything;
             textures.image_strip = None;
             textures.last_image = None;
+            textures.slot_freed = false;
         });
     }
 }
 
-impl PlatformAtlas for DirectXAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: gpui::RenderSvgParams,
-        build: &mut dyn FnMut() -> anyhow::Result<Option<gpui::SvgAlphaMask>>,
-    ) -> anyhow::Result<Option<gpui::AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn max_texture_dimension(&self) -> DevicePixels {
-        self.state.borrow().backend.max_size.width
-    }
-
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> anyhow::Result<
-            Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
-        >,
-    ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.remove_tiles(|state| state.remove(key));
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.remove_tiles(|state| state.remove_where(predicate));
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
+gpui::impl_platform_atlas!(DirectXAtlas);
 
 impl AtlasBackend for DirectXAtlasTextures {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        self.max_size.width
+    }
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -237,8 +187,20 @@ impl AtlasBackend for DirectXAtlasTextures {
             if self.last_image.is_some_and(|(target, _)| target == id) {
                 self.last_image = None;
             }
-            self.storage.remove_slot(id);
+            if self.storage.remove_slot(id).is_some() {
+                self.slot_freed = true;
+            }
             self.changes.add_texture(id);
+        }
+    }
+
+    fn flush_removed(&mut self) {
+        // D3D11 only destroys released objects at the next flush or present, which may never come
+        // if the window went idle.
+        if std::mem::take(&mut self.slot_freed) {
+            // SAFETY: the immediate context is alive and only used on this thread. A flush
+            // submits what it recorded and leaves the bound state alone.
+            unsafe { self.device_context.Flush() };
         }
     }
 
@@ -511,7 +473,7 @@ fn max_texture_size(device: &ID3D11Device) -> Size<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, Point, RenderImageParams};
+    use gpui::{AtlasKey, ImageId, PlatformAtlas as _, Point, RenderImageParams};
     use std::borrow::Cow;
     use windows::Win32::{
         Foundation::HMODULE,

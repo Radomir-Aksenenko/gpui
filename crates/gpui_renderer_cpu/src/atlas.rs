@@ -1,10 +1,9 @@
-use std::{borrow::Cow, cell::RefCell, ops::Deref, sync::Arc};
+use std::{cell::RefCell, ops::Deref, sync::Arc};
 
 use anyhow::{Result, ensure};
 use gpui::{
-    AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point,
-    RenderImageParams, RenderSvgParams, Size, SpareAtlasPool, SvgAlphaMask, TileId,
+    AtlasBackend, AtlasInvalidationFlag, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, Point, Size, SpareAtlasPool, TileId,
     atlas_texture_byte_size, is_large_atlas_image, is_valid_atlas_tile_size, point,
 };
 
@@ -353,73 +352,7 @@ impl CpuAtlas {
     }
 }
 
-impl PlatformAtlas for CpuAtlas {
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn share_image(
-        &self,
-        key: RenderImageParams,
-        size: Size<DevicePixels>,
-        pixels: &Arc<Vec<u8>>,
-        is_premultiplied: bool,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().insert_image_with(key, |textures| {
-            Ok(textures.share_image(size, pixels, is_premultiplied))
-        })
-    }
-
-    fn get_or_insert_svg_with(
-        &self,
-        key: RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<SvgAlphaMask>>,
-    ) -> Result<Option<AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn max_texture_dimension(&self) -> DevicePixels {
-        MAX_TEXTURE_SIZE
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        let mut state = self.state.borrow_mut();
-        state.trim_tile_index();
-        let textures = &mut state.backend;
-        textures.spare_polychrome.trim();
-        textures.monochrome.trim();
-        textures.polychrome.trim();
-        textures.subpixel.trim();
-    }
-
-    fn release_spare_textures(&self) {
-        self.state
-            .borrow_mut()
-            .backend
-            .spare_polychrome
-            .clear_and_shrink();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
+gpui::impl_platform_atlas!(CpuAtlas);
 
 impl Textures {
     fn share_image(
@@ -460,6 +393,30 @@ impl Textures {
 }
 
 impl AtlasBackend for Textures {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        MAX_TEXTURE_SIZE
+    }
+
+    fn share_image(
+        &mut self,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        Ok(self.share_image(size, pixels, is_premultiplied))
+    }
+
+    fn trim(&mut self) {
+        self.spare_polychrome.trim();
+        self.monochrome.trim();
+        self.polychrome.trim();
+        self.subpixel.trim();
+    }
+
+    fn release_spare_textures(&mut self) {
+        self.spare_polychrome.clear_and_shrink();
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -542,7 +499,8 @@ impl AtlasBackend for Textures {
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use gpui::{ImageId, size};
+    use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams, size};
+    use std::borrow::Cow;
 
     #[test]
     fn a_closed_gallery_leaves_no_places_for_its_images() -> Result<()> {
