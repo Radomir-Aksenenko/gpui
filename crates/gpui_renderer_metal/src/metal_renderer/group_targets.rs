@@ -115,6 +115,14 @@ impl GroupTargetPool {
         self.last_frame.clear();
     }
 
+    pub(super) fn release_unused(&mut self) {
+        if !self.hold_retirement {
+            self.reclaim(false);
+        }
+        self.free.clear();
+        self.free.shrink_to_fit();
+    }
+
     pub(super) fn reclaim(&mut self, wait: bool) {
         let mut pending = Vec::new();
         for batch in self.retired.drain(..) {

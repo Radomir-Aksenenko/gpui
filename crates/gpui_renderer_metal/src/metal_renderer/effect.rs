@@ -383,6 +383,13 @@ impl Effects {
         self.begin_frame_keeping(IDLE_FRAMES);
     }
 
+    /// Drops pooled temporary textures and dead cached images when a window stays hidden.
+    pub(super) fn release_temporaries(&mut self) {
+        self.pool.clear();
+        self.pool.shrink_to_fit();
+        self.release_dead_images();
+    }
+
     fn begin_frame_keeping(&mut self, idle: u64) {
         self.frame += 1;
         let frame = self.frame;
