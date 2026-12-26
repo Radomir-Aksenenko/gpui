@@ -13,8 +13,8 @@ use std::{
 };
 
 use gpui::{
-    BackgroundKind, Bounds, Corners, Edges, MonochromeSprite, PaintedPath, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, Underline,
+    BackgroundKind, Bounds, MonochromeSprite, PaintedPath, PolychromeSprite, PrimitiveBatch, Quad,
+    ScaledPixels, Scene, Shadow, SubpixelSprite, Underline,
 };
 
 use crate::{
@@ -395,7 +395,7 @@ impl<'a> Batches<'a> {
 }
 
 fn covers_opaquely(quad: &Quad, area: DamageRegion) -> bool {
-    if quad.border_widths != Edges::default() || quad.corner_radii != Corners::default() {
+    if !quad.is_unrounded_unbordered() {
         return false;
     }
     let is_opaque = match quad.background.kind() {
@@ -435,11 +435,7 @@ fn without_covers<'a>(
                 continue;
             }
             let part = parts.swap_remove(at);
-            parts.extend(
-                part.around(hidden)
-                    .into_iter()
-                    .filter(|part| !part.is_empty()),
-            );
+            parts.extend(part.non_empty_around(hidden));
         }
     }
     parts
@@ -472,11 +468,9 @@ impl Painter {
             let cover = frame.batches.last_opaque_cover(part);
             match self.opaque_image(frame, part) {
                 Some((image, inside)) if cover < Some(image) => {
-                    for part in part.around(inside) {
-                        if !part.is_empty() {
-                            let cover = frame.batches.last_opaque_cover(part);
-                            self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
-                        }
+                    for part in part.non_empty_around(inside) {
+                        let cover = frame.batches.last_opaque_cover(part);
+                        self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
                     }
                     let canvas = &mut canvas.limited(inside);
                     self.draw_part(frame, canvas, region, inside, Some(image));

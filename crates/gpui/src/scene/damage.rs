@@ -107,6 +107,11 @@ impl DamageRegion {
         [above, below, left, right]
     }
 
+    /// Non-empty bands left of `self` around `inside`, which must lie within `self`.
+    pub fn non_empty_around(self, inside: Self) -> impl Iterator<Item = Self> {
+        self.around(inside).into_iter().filter(|p| !p.is_empty())
+    }
+
     /// How many pixels the region covers, or `0` when [`Self::is_empty`].
     pub fn area(self) -> i64 {
         if self.is_empty() {

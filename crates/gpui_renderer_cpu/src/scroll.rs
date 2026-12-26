@@ -2,9 +2,9 @@
 //! instead of drawn again.
 
 use gpui::{
-    AtlasChanges, AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla,
-    MonochromeSprite, PaintedFrame, PaintedPath, PolychromeSprite, PrimitiveBatch, PrimitiveKey,
-    Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TileId, TransformationMatrix, Underline,
+    AtlasChanges, AtlasTile, BorderStyle, Bounds, ContentMask, Edges, Hsla, MonochromeSprite,
+    PaintedFrame, PaintedPath, PolychromeSprite, PrimitiveBatch, PrimitiveKey, Quad, ScaledPixels,
+    Scene, Shadow, SubpixelSprite, TileId, TransformationMatrix, Underline,
 };
 
 use crate::{DamageRegion, renderer::covered, shadow};
@@ -121,8 +121,7 @@ fn has_wallpaper(scene: &Scene, region: DamageRegion) -> bool {
     };
     let mut quads = scene.quads.iter();
     let mut images = scene.polychrome_sprites.iter();
-    quads
-        .any(|quad| fills(&quad.bounds, &quad.content_mask) && quad.background.as_solid().is_none())
+    quads.any(|quad| fills(&quad.bounds, &quad.content_mask) && quad.is_non_solid())
         || images.any(|image| fills(&image.bounds, &image.content_mask))
 }
 
@@ -199,12 +198,7 @@ fn find(
     let before = items(&before, last.batches(), |_| false, moved(to, -by), by);
     let after = items(&after, scene.batches(), is_new, to, 0);
     let mut rest = differences(&before, &after, region.area() / 2)?;
-    rest.extend(
-        region
-            .around(to)
-            .into_iter()
-            .filter(|part| !part.is_empty()),
-    );
+    rest.extend(region.non_empty_around(to));
     Some(Scroll {
         region,
         to,
@@ -585,7 +579,7 @@ fn quad_look(quad: &Quad, is_everywhere: bool, by: i32) -> Option<PrimitiveKey> 
     } = quad;
     let color = background.as_solid()?;
     let has_border = *border_widths != Edges::default();
-    let is_plain = !has_border && *corner_radii == Corners::default();
+    let is_plain = quad.is_unrounded_unbordered();
     let look = PrimitiveKey::new(1).color(&color);
     if is_plain && is_everywhere {
         return Some(look);

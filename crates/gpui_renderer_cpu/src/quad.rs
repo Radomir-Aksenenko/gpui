@@ -27,9 +27,7 @@ pub(crate) fn draw(
     if area.is_empty() {
         return;
     }
-    let has_border = quad.border_widths != Edges::default();
-    if !has_border
-        && quad.corner_radii == Corners::default()
+    if quad.is_unrounded_unbordered()
         && let Some(color) = quad.background.as_solid()
     {
         let wash = Wash::new(blend::color(color));
@@ -38,6 +36,7 @@ pub(crate) fn draw(
         }
         return;
     }
+    let has_border = quad.border_widths != Edges::default();
     let shape = shapes.get(
         &quad.bounds,
         &quad.corner_radii,

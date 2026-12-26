@@ -2797,6 +2797,26 @@ pub struct Quad {
     pub border_widths: Edges<ScaledPixels>,
 }
 
+impl Quad {
+    /// Whether the quad has neither rounded corners nor borders.
+    #[inline]
+    pub fn is_unrounded_unbordered(&self) -> bool {
+        self.corner_radii == Corners::default() && self.border_widths == Edges::default()
+    }
+
+    /// Whether the quad has a solid background with alpha at least `1.0`.
+    #[inline]
+    pub fn is_opaque_solid(&self) -> bool {
+        self.background.as_solid().is_some_and(|c| c.a >= 1.0)
+    }
+
+    /// Whether the quad has a non-solid background (gradient or pattern).
+    #[inline]
+    pub fn is_non_solid(&self) -> bool {
+        self.background.as_solid().is_none()
+    }
+}
+
 impl From<Quad> for Primitive {
     fn from(quad: Quad) -> Self {
         Primitive::Quad(quad)

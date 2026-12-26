@@ -1128,12 +1128,12 @@ impl WgpuPipelines {
         if !scene.quads.is_empty() {
             needed = needed.union(PipelineMask::QUADS);
             if !self.compiled.contains(PipelineMask::OPAQUE_QUADS)
-                && scene.quads.iter().any(is_opaque_solid_quad)
+                && scene.quads.iter().any(gpui::Quad::is_opaque_solid)
             {
                 needed = needed.union(PipelineMask::OPAQUE_QUADS);
             }
             if !self.compiled.contains(PipelineMask::OPAQUE_GRADIENTS)
-                && scene.quads.iter().any(is_non_solid_quad)
+                && scene.quads.iter().any(gpui::Quad::is_non_solid)
             {
                 needed = needed.union(PipelineMask::OPAQUE_GRADIENTS);
             }
@@ -2765,7 +2765,7 @@ impl WgpuRendererCore {
             damage,
             instance_bindings,
             self.resources().pipelines.opaque_quads.as_ref(),
-            is_opaque_solid_quad,
+            gpui::Quad::is_opaque_solid,
             pass,
         );
         self.draw_opaque_quad_pipeline(
@@ -2774,7 +2774,7 @@ impl WgpuRendererCore {
             damage,
             instance_bindings,
             self.resources().pipelines.opaque_gradients.as_ref(),
-            is_non_solid_quad,
+            gpui::Quad::is_non_solid,
             pass,
         );
     }
@@ -4443,18 +4443,6 @@ fn fit_surface_config(
         // Every surface supports this mode.
         config.present_mode = wgpu::PresentMode::Fifo;
     }
-}
-
-#[inline]
-fn is_opaque_solid_quad(quad: &gpui::Quad) -> bool {
-    quad.background
-        .as_solid()
-        .is_some_and(|solid| solid.a >= 1.0)
-}
-
-#[inline]
-fn is_non_solid_quad(quad: &gpui::Quad) -> bool {
-    quad.background.as_solid().is_none()
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -8483,21 +8471,27 @@ fn fs_main() -> @location(0) vec4<f32> {
     #[test]
     fn cpu_opaque_quad_predicates_skip_unused_subpasses() {
         let mut quad = Quad::default();
+        assert!(quad.is_unrounded_unbordered());
+        quad.corner_radii.top_left = ScaledPixels(2.0);
+        assert!(!quad.is_unrounded_unbordered());
+        quad.corner_radii = Corners::default();
+        quad.border_widths.left = ScaledPixels(1.0);
+        assert!(!quad.is_unrounded_unbordered());
         quad.background = gpui::red().into();
-        assert!(is_opaque_solid_quad(&quad));
-        assert!(!is_non_solid_quad(&quad));
+        assert!(quad.is_opaque_solid());
+        assert!(!quad.is_non_solid());
 
         quad.background = gpui::red().opacity(0.5).into();
-        assert!(!is_opaque_solid_quad(&quad));
-        assert!(!is_non_solid_quad(&quad));
+        assert!(!quad.is_opaque_solid());
+        assert!(!quad.is_non_solid());
 
         quad.background = linear_gradient(
             45.0,
             linear_color_stop(gpui::red(), 0.0),
             linear_color_stop(gpui::blue(), 1.0),
         );
-        assert!(!is_opaque_solid_quad(&quad));
-        assert!(is_non_solid_quad(&quad));
+        assert!(!quad.is_opaque_solid());
+        assert!(quad.is_non_solid());
     }
 
     #[cfg(not(target_family = "wasm"))]

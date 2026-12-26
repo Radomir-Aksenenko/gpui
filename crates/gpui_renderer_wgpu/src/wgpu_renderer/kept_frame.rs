@@ -1,8 +1,7 @@
 use super::{Scissor, WgpuRendererCore, effect};
 use anyhow::Result;
 use gpui::{
-    Bounds, Corners, DamageRegion, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad,
-    Scene, Size,
+    Bounds, DamageRegion, DevicePixels, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -139,13 +138,7 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
         if open.is_empty() {
             break;
         }
-        let is_opaque = quad
-            .background
-            .as_solid()
-            .is_some_and(|color| color.a >= 1.0)
-            && quad.corner_radii == Corners::default()
-            && quad.border_widths == Edges::default();
-        if !is_opaque {
+        if !quad.is_opaque_solid() || !quad.is_unrounded_unbordered() {
             continue;
         }
         // Intersecting first can hide a non-finite edge behind the other rectangle.
@@ -173,7 +166,7 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
             if hit.is_empty() {
                 rest.push(part);
             } else {
-                rest.extend(part.around(hit).into_iter().filter(|side| !side.is_empty()));
+                rest.extend(part.non_empty_around(hit));
             }
         }
         if rest.len() <= MAX_UNCOVERED {
@@ -198,10 +191,10 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     use gpui::{
-        AtlasKey, AtlasTile, BackdropEffect, BgraImage, ChangingScene, ContentMask, EffectBinding,
-        EffectStep, Hsla, ImageId, PaintCustom, PlatformAtlas as _, PlatformHeadlessRenderer as _,
-        PolychromeSprite, Primitive, Quad, RenderImageParams, ScaledPixels, point, size,
-        test_effects,
+        AtlasKey, AtlasTile, BackdropEffect, BgraImage, ChangingScene, ContentMask, Corners,
+        EffectBinding, EffectStep, Hsla, ImageId, PaintCustom, PlatformAtlas as _,
+        PlatformHeadlessRenderer as _, PolychromeSprite, Primitive, Quad, RenderImageParams,
+        ScaledPixels, point, size, test_effects,
     };
     use std::rc::Rc;
 

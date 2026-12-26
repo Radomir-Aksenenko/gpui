@@ -2,7 +2,7 @@ use super::*;
 use crate::{Canvas, CpuRenderer, frame::Plan};
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, Background, DevicePixels, FontId, GlyphId, ImageId, PathBuilder, Pixels,
+    AtlasKey, Background, Corners, DevicePixels, FontId, GlyphId, ImageId, PathBuilder, Pixels,
     PlatformAtlas as _, Point, Primitive, RenderGlyphParams, RenderImageParams, RenderSvgParams,
     TransformationMatrix, checkerboard, linear_color_stop, linear_gradient, pattern_slash, point,
     px, size,
@@ -1100,7 +1100,9 @@ fn shared_primitive_key_and_damage_region_cutouts_distinguish_every_field() {
         [70, 35, 100, 60],
     ];
     assert_eq!(outer.around(rect([25, 35, 70, 60])), expected.map(rect));
-    assert!(outer.around(outer).into_iter().all(|s| s.is_empty()));
+    let flush = outer.non_empty_around(rect([10, 20, 70, 80]));
+    assert_eq!(flush.collect::<Vec<_>>(), [rect([70, 20, 100, 80])]);
+    assert_eq!(outer.non_empty_around(outer).count(), 0);
 
     let [mono, sub] = [
         gpui::AtlasTextureKind::Monochrome,
