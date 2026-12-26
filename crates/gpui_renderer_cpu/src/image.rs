@@ -340,8 +340,13 @@ impl Paint for ImagePaint<'_> {
     fn fill_uniform(&mut self, row: &mut [u32], x: i32, y: i32, coverage: f32) {
         let weight = blend::weight(coverage * self.opacity);
         let is_premultiplied = self.is_premultiplied;
+        let is_opaque = self.tile_is_opaque;
         let pixels = &self.pixels(x, y)[..row.len()];
-        blend_pixels(row, pixels, weight, is_premultiplied);
+        if is_opaque {
+            fade_opaque(row, pixels, weight, is_premultiplied);
+        } else {
+            blend_pixels(row, pixels, weight, is_premultiplied);
+        }
     }
 }
 
@@ -432,6 +437,34 @@ fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied:
 
 const ALPHA: u32 = 0xff00_0000;
 
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn fade_opaque_span(
+    below: &mut [[u32; 4]],
+    pixels: &[[u32; 4]],
+    opacity: u16,
+    premultiplied: bool,
+) {
+    let alpha = upper_half(widen(255), opacity);
+    let source = if premultiplied { opacity } else { alpha };
+    let keep = FULL - alpha;
+    for (below, above) in below.iter_mut().zip(pixels) {
+        let colors = above.map(u32::to_le_bytes);
+        let mut bytes = below.map(u32::to_le_bytes);
+        for (byte, color) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors.as_flattened())
+        {
+            *byte = blend::add(
+                upper_half(widen(*color), source),
+                upper_half(widen(*byte), keep),
+            );
+        }
+        *below = bytes.map(u32::from_le_bytes);
+    }
+}
+
 fn blend_straight_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacity: u16) {
     let len = blocks.len().min(pixel_blocks.len());
     let blocks = &mut blocks[..len];
@@ -443,16 +476,34 @@ fn blend_straight_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacit
             i += 1;
             continue;
         }
-        if a & b & c & d >= ALPHA && opacity == FULL {
-            blocks[i] = pixel_blocks[i];
+        if a & b & c & d >= ALPHA {
+            if opacity == FULL {
+                blocks[i] = pixel_blocks[i];
+                i += 1;
+                continue;
+            }
+            let start = i;
             i += 1;
+            while i < len {
+                let [a, b, c, d] = pixel_blocks[i];
+                if a & b & c & d < ALPHA {
+                    break;
+                }
+                i += 1;
+            }
+            fade_opaque_span(
+                &mut blocks[start..i],
+                &pixel_blocks[start..i],
+                opacity,
+                false,
+            );
             continue;
         }
         let start = i;
         i += 1;
         while i < len {
             let [a, b, c, d] = pixel_blocks[i];
-            if (a | b | c | d) & ALPHA == 0 || (a & b & c & d >= ALPHA && opacity == FULL) {
+            if (a | b | c | d) & ALPHA == 0 || a & b & c & d >= ALPHA {
                 break;
             }
             i += 1;
@@ -473,16 +524,34 @@ fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], o
             i += 1;
             continue;
         }
-        if a & b & c & d >= ALPHA && opacity == FULL {
-            blocks[i] = pixel_blocks[i];
+        if a & b & c & d >= ALPHA {
+            if opacity == FULL {
+                blocks[i] = pixel_blocks[i];
+                i += 1;
+                continue;
+            }
+            let start = i;
             i += 1;
+            while i < len {
+                let [a, b, c, d] = pixel_blocks[i];
+                if a & b & c & d < ALPHA {
+                    break;
+                }
+                i += 1;
+            }
+            fade_opaque_span(
+                &mut blocks[start..i],
+                &pixel_blocks[start..i],
+                opacity,
+                true,
+            );
             continue;
         }
         let start = i;
         i += 1;
         while i < len {
             let [a, b, c, d] = pixel_blocks[i];
-            if (a | b | c | d) == 0 || (a & b & c & d >= ALPHA && opacity == FULL) {
+            if (a | b | c | d) == 0 || a & b & c & d >= ALPHA {
                 break;
             }
             i += 1;
@@ -491,7 +560,8 @@ fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], o
     }
 }
 
-#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn blend_straight_span(below: &mut [[u32; 4]], pixels: &[[u32; 4]], opacity: u16) {
     if opacity == FULL {
         blend_straight_blocks(below, pixels, |alpha| u16::from(alpha) << 8);
@@ -518,7 +588,8 @@ fn blend_straight_blocks(below: &mut [[u32; 4]], pixels: &[[u32; 4]], weight: im
     }
 }
 
-#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn blend_premultiplied_span(below: &mut [[u32; 4]], pixels: &[[u32; 4]], opacity: u16) {
     if opacity == FULL {
         for (below, pixels) in below.iter_mut().zip(pixels) {
@@ -540,24 +611,18 @@ fn blend_premultiplied_span(below: &mut [[u32; 4]], pixels: &[[u32; 4]], opacity
         return;
     }
     for (below, pixels) in below.iter_mut().zip(pixels) {
-        let mut keeps = [0u16; 16];
-        let mut colors = [[0u8; 4]; 4];
-        for p in 0..4 {
-            let pixel = pixels[p];
-            let keep = FULL - upper_half(widen((pixel >> 24) as u8), opacity);
-            keeps[p * 4] = keep;
-            keeps[p * 4 + 1] = keep;
-            keeps[p * 4 + 2] = keep;
-            keeps[p * 4 + 3] = keep;
-            colors[p] = pixel.to_le_bytes();
-        }
+        let source = pixels.map(u32::to_le_bytes);
         let mut bytes = below.map(u32::to_le_bytes);
-        let dst = bytes.as_flattened_mut();
-        let src = colors.as_flattened();
-        for i in 0..16 {
-            dst[i] = blend::add(
-                upper_half(widen(src[i]), opacity),
-                upper_half(widen(dst[i]), keeps[i]),
+        let keeps = source.map(|pixel| [FULL - upper_half(widen(pixel[3]), opacity); 4]);
+        for ((byte, color), keep) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(source.as_flattened())
+            .zip(keeps.as_flattened())
+        {
+            *byte = blend::add(
+                upper_half(widen(*color), opacity),
+                upper_half(widen(*byte), *keep),
             );
         }
         *below = bytes.map(u32::from_le_bytes);
@@ -1001,6 +1066,111 @@ mod tests {
                     .collect();
                 blend_pixels(&mut below, &pixels, opacity, false);
                 assert_eq!(below, expected, "opacity {opacity}, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn faded_opaque_and_mixed_premultiplied_spans_match_reference() {
+        let mut seed = 0x51a7_c0de_cafe_1234u64;
+        for opacity in [0, 1, 128, 0x7f80, FULL - 1, FULL] {
+            for len in [1, 4, 16, 35] {
+                let mut below: Vec<u32> = (0..len).map(|_| next_u32(&mut seed)).collect();
+                let mut pixels: Vec<u32> = (0..len)
+                    .map(|i| match i % 5 {
+                        0 => 0,
+                        1 => next_u32(&mut seed) | ALPHA,
+                        _ => next_u32(&mut seed),
+                    })
+                    .collect();
+                if len >= 16 {
+                    pixels[0..4].fill(0x0000_0000);
+                    pixels[4..12].fill(0xff44_88cc);
+                }
+                let expected: Vec<u32> = below
+                    .iter()
+                    .zip(&pixels)
+                    .map(|(&b, &p)| reference_blend_pixel(b, p, opacity, true))
+                    .collect();
+                blend_pixels(&mut below, &pixels, opacity, true);
+                assert_eq!(below, expected, "opacity {opacity}, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_fill_uniform_matches_blend_pixels() {
+        let texels = [
+            0xff12_3456,
+            0xffab_cdef,
+            0xff00_0000,
+            0xffff_ffff,
+            0xff77_8899,
+            0xff10_2030,
+            0xfffe_dcba,
+        ];
+        let tile = Tile {
+            texels: &texels,
+            width: 7,
+            height: 1,
+            stride: 7,
+            is_padded: false,
+        };
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 7,
+            bottom: 1,
+        };
+        for premultiplied in [false, true] {
+            for opacity in [0.5, 1.0] {
+                let sprite = PolychromeSprite {
+                    order: 0,
+                    #[cfg(gpui_corner_curve)]
+                    corner_curve: crate::corner::CornerCurve::Circular,
+                    pad: u16::from(premultiplied),
+                    tile: gpui::AtlasTile {
+                        texture_id: gpui::AtlasTextureId {
+                            index: 0,
+                            kind: gpui::AtlasTextureKind::Polychrome,
+                        },
+                        tile_id: gpui::TileId(0),
+                        padding: 0,
+                        bounds: Bounds::new(
+                            point(DevicePixels(0), DevicePixels(0)),
+                            size(DevicePixels(7), DevicePixels(1)),
+                        ),
+                    },
+                    grayscale: false.into(),
+                    opacity,
+                    bounds: Bounds::new(
+                        point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                        size(ScaledPixels(7.0), ScaledPixels(1.0)),
+                    ),
+                    content_mask: ContentMask {
+                        bounds: Bounds::new(
+                            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                            size(ScaledPixels(7.0), ScaledPixels(1.0)),
+                        ),
+                    },
+                    corner_radii: Corners::default(),
+                };
+                for coverage in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let mut actual = [0x9481_d93cu32; 7];
+                    let mut expected = actual;
+                    let mut paint = ImagePaint::new(&sprite, tile, None, opacity, true, area);
+                    paint.fill_uniform(&mut actual, 0, 0, coverage);
+                    blend_pixels(
+                        &mut expected,
+                        &texels,
+                        blend::weight(coverage * opacity),
+                        premultiplied,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "premul={premultiplied} opacity={opacity} coverage={coverage}"
+                    );
+                }
             }
         }
     }
