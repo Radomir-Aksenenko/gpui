@@ -802,3 +802,63 @@ fn isolated_display_updates_a_window_when_its_decorations_change() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_fixed_size_and_non_minimizable_windows_ignore_wm_requests() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    async fn pointer(arguments: &[&str]) {
+        let status = Command::new("xdotool").args(arguments).status().await;
+        assert!(status.unwrap().success());
+    }
+
+    run(
+        WindowManager::connect(),
+        async |manager, _first, _seen, cx| {
+            manager.listen();
+            for enabled in [true, false] {
+                let bounds = Bounds::new(Default::default(), size(px(400.), px(300.)));
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(WindowDecorations::Client),
+                    is_resizable: enabled,
+                    is_minimizable: enabled,
+                    ..Default::default()
+                };
+                let (send, mut seen) = unbounded();
+                let window = cx
+                    .open_window(options, |_, cx| cx.new(|_| Probe(send)))
+                    .await
+                    .unwrap();
+                seen.next().await.expect("the window is open");
+                let _ = manager.requests("_NET_WM_STATE");
+                let _ = manager.requests("WM_CHANGE_STATE");
+                let _ = manager.requests("_NET_WM_MOVERESIZE");
+
+                window
+                    .update(cx, |_, window, _| window.zoom_window())
+                    .unwrap();
+                assert_eq!(manager.requests("_NET_WM_STATE"), usize::from(enabled));
+
+                window
+                    .update(cx, |_, window, _| window.minimize_window())
+                    .unwrap();
+                assert_eq!(manager.requests("WM_CHANGE_STATE"), usize::from(enabled));
+
+                pointer(&["mousemove", "60", "60", "mousedown", "1"]).await;
+                wait_for(Seen::Press, &mut seen).await;
+                window
+                    .update(cx, |_, window, _| {
+                        window.start_window_resize(gpui::ResizeEdge::Right);
+                    })
+                    .unwrap();
+                assert_eq!(manager.requests("_NET_WM_MOVERESIZE"), usize::from(enabled));
+                pointer(&["mouseup", "1"]).await;
+                wait_for(Seen::Release, &mut seen).await;
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            }
+        },
+    );
+}

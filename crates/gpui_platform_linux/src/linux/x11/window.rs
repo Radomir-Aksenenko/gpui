@@ -978,10 +978,11 @@ impl X11WindowState {
             if params.kind != WindowKind::PopUp {
                 match params.window_bounds {
                     WindowBounds::Windowed(_) => {}
-                    WindowBounds::Maximized(_) => initial_state.extend([
+                    WindowBounds::Maximized(_) if params.is_resizable => initial_state.extend([
                         atoms._NET_WM_STATE_MAXIMIZED_VERT,
                         atoms._NET_WM_STATE_MAXIMIZED_HORZ,
                     ]),
+                    WindowBounds::Maximized(_) => {}
                     WindowBounds::Fullscreen(_) => {
                         initial_state.push(atoms._NET_WM_STATE_FULLSCREEN);
                     }
@@ -2766,6 +2767,9 @@ impl PlatformWindow for X11Window {
 
     fn minimize(&self) {
         let state = self.0.state.borrow();
+        if !state.is_minimizable {
+            return;
+        }
         const WINDOW_ICONIC_STATE: u32 = 3;
         let message = ClientMessageEvent::new(
             32,
@@ -2802,6 +2806,9 @@ impl PlatformWindow for X11Window {
 
     fn zoom(&self) {
         let state = self.0.state.borrow();
+        if !state.is_resizable {
+            return;
+        }
         let Some(action) = state.wm_state.zoom_action() else {
             return;
         };
@@ -2948,6 +2955,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {
+        let state = self.0.state.borrow();
+        if !state.is_resizable || state.wm_state.is_maximized() || state.wm_state.fullscreen {
+            return;
+        }
+        drop(state);
         self.send_moveresize(resize_edge_to_moveresize(edge))
             .log_err();
     }
@@ -3836,5 +3848,33 @@ mod tests {
         assert_eq!(*observed.borrow(), vec![(false, Some(false))]);
         assert!(state.state.borrow().common.active);
         assert_eq!(state.state.borrow().common.a11y.last_focus, Some(true));
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn fixed_size_windows_do_not_open_maximized_or_zoom() {
+        for is_resizable in [true, false] {
+            let (_window, state) = x11_window_with(|params| {
+                params.is_resizable = is_resizable;
+                params.window_bounds = WindowBounds::Maximized(params.window_bounds.get_bounds());
+            });
+            let atoms = state.state.borrow().atoms;
+            let expected = if is_resizable {
+                vec![
+                    atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                    atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(state.wm_state_atoms(), expected, "initial: {is_resizable}");
+
+            let (window, state) = x11_window_with(|params| {
+                params.is_resizable = is_resizable;
+            });
+            assert!(state.wm_state_atoms().is_empty());
+            window.zoom();
+            assert_eq!(state.wm_state_atoms(), expected, "zoom: {is_resizable}");
+        }
     }
 }

@@ -1136,11 +1136,12 @@ impl WindowResources {
         };
         let (style, rect, restore) = match params.window_bounds {
             WindowBounds::Windowed(_) => (dwstyle, window_rect, None),
-            WindowBounds::Maximized(_) => (
+            WindowBounds::Maximized(_) if params.is_resizable => (
                 dwstyle | WS_MAXIMIZE,
                 window_rect,
                 Some(Restore::Maximized(frame)),
             ),
+            WindowBounds::Maximized(_) => (dwstyle, window_rect, None),
             // `WS_POPUP` keeps Windows from adding `WS_CAPTION`.
             WindowBounds::Fullscreen(_) => (
                 (dwstyle & !FRAME_STYLE) | WS_POPUP,
@@ -1594,6 +1595,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn minimize(&self) {
+        if !self.is_minimizable {
+            return;
+        }
         if self.state.pending_show.get().is_some() {
             self.state.zoom_on_show.set(false);
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
@@ -1773,7 +1777,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {
-        if !self.is_resizable || self.state.is_maximized() {
+        if !self.is_resizable || self.state.is_maximized() || self.state.is_fullscreen() {
             return;
         }
         self.request_window_drag(match edge {
@@ -8924,5 +8928,77 @@ pub(crate) mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    #[test]
+    fn minimize_is_ignored_for_a_non_minimizable_window() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, initial| {
+                for (is_minimizable, visible) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(initial)),
+                        is_minimizable,
+                        show: false,
+                        ..Default::default()
+                    };
+                    let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let mut cx = window.update(cx, |_, window, cx| window.to_async(cx))?;
+                    let hwnd = cx.update(|window, _| window_hwnd(window))?;
+                    if visible {
+                        update_and_wait(&mut cx, |window| window.activate_window()).await;
+                        update_and_wait(&mut cx, |window| window.minimize_window()).await;
+                    } else {
+                        update_and_wait(&mut cx, |window| window.minimize_window()).await;
+                        platform.window_for_test(hwnd).unwrap().show_initially();
+                    }
+                    let minimized = minimized_after_pending_shows(hwnd);
+                    ensure!(
+                        minimized == is_minimizable,
+                        "minimizable: {is_minimizable}, visible: {visible}, minimized: {minimized}"
+                    );
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn fixed_size_window_does_not_open_maximized() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async |cx, _, initial| {
+            for is_resizable in [true, false] {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Maximized(initial)),
+                    is_resizable,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                let mut cx = window.update(cx, |_, window, cx| window.to_async(cx))?;
+                let hwnd = cx.update(|window, _| window_hwnd(window))?;
+                update_and_wait(&mut cx, |window| window.activate_window()).await;
+                minimized_after_pending_shows(hwnd);
+                let maximized = cx.update(|window, _| window.is_maximized())?;
+                ensure!(
+                    maximized == is_resizable,
+                    "resizable: {is_resizable}, maximized: {maximized}"
+                );
+            }
+            Ok(())
+        })?
     }
 }

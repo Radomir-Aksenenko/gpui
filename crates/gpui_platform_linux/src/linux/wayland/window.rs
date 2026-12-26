@@ -2664,7 +2664,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn minimize(&self) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let state = self.borrow();
+        if !state.is_minimizable {
+            return;
+        }
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_minimized();
         }
     }
@@ -2684,7 +2688,7 @@ impl PlatformWindow for WaylandWindow {
     fn zoom(&self) {
         let state = self.borrow();
         // The compositor keeps the request until the window leaves fullscreen.
-        if state.fullscreen {
+        if !state.is_resizable || state.fullscreen {
             return;
         }
         if let Some(toplevel) = state.surface_state.toplevel() {
@@ -2846,6 +2850,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
+        if !state.is_resizable || state.maximized || state.fullscreen {
+            return;
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.resize(
                 &state.client.seat(),

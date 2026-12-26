@@ -642,3 +642,95 @@ fn a_window_that_cannot_be_moved_does_not_start_a_move() {
         assert_eq!(moves.len(), usize::from(is_movable), "{is_movable}");
     }
 }
+
+#[test]
+fn a_window_that_cannot_be_resized_does_not_maximize_or_start_a_resize() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    for is_resizable in [true, false] {
+        let mut client = Client::connect(&[]);
+        client.is_resizable = is_resizable;
+        let bounds = Bounds::new(Point::default(), size(px(SIZE.0), px(SIZE.1)));
+        let params = WindowParams {
+            window_bounds: WindowBounds::Maximized(bounds),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable,
+            is_minimizable: true,
+            focus: true,
+            show: true,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        let handle = WindowHandle::<Empty>::new(1.into());
+        let Ok(window) = client.connection.open_window(handle.into(), params) else {
+            return;
+        };
+        let surface = client.last_xdg_surface();
+        let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+        let initial_maximizes = client.requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE);
+        assert_eq!(
+            initial_maximizes.len(),
+            usize::from(is_resizable),
+            "initial maximize: {is_resizable}"
+        );
+
+        window.zoom();
+        let after_zoom = client.requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE);
+        assert_eq!(
+            after_zoom.len(),
+            2 * usize::from(is_resizable),
+            "zoom: {is_resizable}"
+        );
+
+        client.click(client.last_surface(), 9);
+        window.start_window_resize(gpui::ResizeEdge::Right);
+        let resizes = client.requests(toplevel, xdg_toplevel::REQ_RESIZE_OPCODE);
+        assert_eq!(
+            resizes.len(),
+            usize::from(is_resizable),
+            "resize: {is_resizable}"
+        );
+
+        if is_resizable {
+            for state_word in [1_u32, 2_u32] {
+                client.emit(
+                    toplevel,
+                    xdg_toplevel::EVT_CONFIGURE_OPCODE,
+                    &[0, 0, 4, state_word],
+                );
+                client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[state_word]);
+                window.start_window_resize(gpui::ResizeEdge::Right);
+                let after = client.requests(toplevel, xdg_toplevel::REQ_RESIZE_OPCODE);
+                assert_eq!(after.len(), 1, "state {state_word}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_window_that_cannot_be_minimized_does_not_minimize() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    for is_minimizable in [true, false] {
+        let mut client = Client::connect(&[]);
+        client.is_minimizable = is_minimizable;
+        let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+            return;
+        };
+        let surface = client.last_xdg_surface();
+        let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+
+        window.minimize();
+        let minimizes = client.requests(toplevel, xdg_toplevel::REQ_SET_MINIMIZED_OPCODE);
+        assert_eq!(
+            minimizes.len(),
+            usize::from(is_minimizable),
+            "{is_minimizable}"
+        );
+    }
+}
