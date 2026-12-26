@@ -67,7 +67,7 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
                     DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
                 IDXGISwapChain1,
@@ -80,7 +80,7 @@ use windows::{
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{
-    DirectXDevices, max_texture_dimension, try_to_recover_from_device_lost,
+    DirectXDevices, is_software_adapter, max_texture_dimension, try_to_recover_from_device_lost,
 };
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
@@ -148,6 +148,9 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+
+    /// The parts of the target that the last frame drew into, or nothing if that may be all of it.
+    redrawn: Vec<RECT>,
 
     path_scratch: PathScratch,
 
@@ -254,8 +257,8 @@ impl DirectXRendererDevices {
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
         // SAFETY: the adapter is a live COM object.
-        let is_software = unsafe { adapter.GetDesc1() }
-            .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        let is_software =
+            unsafe { adapter.GetDesc1() }.is_ok_and(|desc| is_software_adapter(&desc));
         let clear_depth_rects = device_context1.is_some()
             && (is_software || cfg!(test))
             && supports_depth_clear_view(device);
@@ -464,6 +467,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             damage: FrameDamage::default(),
+            redrawn: Vec::new(),
             path_scratch: PathScratch::default(),
             presented: None,
         })
@@ -709,7 +713,14 @@ impl D3D11Renderer {
             .context("offscreen renderers have no swap chain to present")?;
         gpui::note_frame_presented("Direct3D 11", &"flip sequential, sync interval 0");
         let _stage = gpui::enter_frame_stage(gpui::FrameStage::Present);
-        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        // The compositor only has to look at these. The rest of the buffer is what the window already shows.
+        let parameters = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: self.redrawn.len() as u32,
+            pDirtyRects: self.redrawn.as_mut_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the rectangles lie within the buffer and outlive the call.
+        let result = unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &parameters) };
         result.ok().context("Presenting swap chain failed")?;
         resources.shows_frame = true;
         // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame.
@@ -879,6 +890,7 @@ impl D3D11Renderer {
     /// finding the changes takes more processor time than it saves. Offscreen frames are
     /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        self.redrawn.clear();
         let software_buffer_count = self
             .devices
             .as_ref()
@@ -947,14 +959,24 @@ impl D3D11Renderer {
             .context("render target missing")?;
         let render_target_view = resources.render_target_view.clone();
         let size = [self.width, self.height];
+        let covered = damage
+            .filter(|_| !scene.customs.is_empty())
+            .map(|damage| damage.over_effects(scene, size, self.supports_sparse_damage()));
+        let damage = covered.as_ref().or(damage);
+        let regions = match damage {
+            Some(damage) => damage
+                .sparse_regions()
+                .filter(|_| self.supports_sparse_damage())
+                .unwrap_or(slice::from_ref(&damage.bounds)),
+            None => slice::from_ref(&whole_target),
+        };
+        let bounds = damage.map_or(whole_target, |damage| damage.bounds);
         let frame = effect::Frame {
             texture: &render_target,
             view: &render_target_view,
             shows_last: resources.shows_frame,
             size,
-            region: damage.map_or(whole_target, |damage| {
-                effect::cover_reads(scene, damage.bounds, size)
-            }),
+            regions,
         };
         let (runs_effect, holds_frame) = self.effects.begin_frame(&device, scene, &frame)?;
         self.holds_frame = holds_frame;
@@ -962,14 +984,6 @@ impl D3D11Renderer {
             return Ok(());
         }
         let runs_effect = |index: usize| runs_effect.get(index).is_some_and(|runs| *runs);
-        let mut covered = Damage::default();
-        let damage = damage.map(|damage| {
-            if damage.bounds == frame.region && !(0..scene.customs.len()).any(runs_effect) {
-                return damage;
-            }
-            covered.bounds = frame.region;
-            &covered
-        });
         // Only the opaque quads below an effect are drawn before it, so that it doesn't see one that belongs above.
         // These are the ends of those ranges.
         let mut effect_quads = scene
@@ -1090,7 +1104,7 @@ impl D3D11Renderer {
                         let start = painted;
                         painted = effect_quads.next().unwrap_or(scene.quads.len());
                         if start < painted {
-                            self.bind_frame(&rect(frame.region))?;
+                            self.bind_frame(&rect(bounds))?;
                             self.bind_paths(scene)?;
                             frame_is_bound = true;
                             self.paint_opaque_quads(
@@ -1102,7 +1116,7 @@ impl D3D11Renderer {
                         }
                     }
                     if !frame_is_bound {
-                        self.bind_frame(&rect(frame.region))?;
+                        self.bind_frame(&rect(bounds))?;
                         self.bind_paths(scene)?;
                     }
                     Ok(())
@@ -1114,6 +1128,9 @@ impl D3D11Renderer {
             .with_context(|| format!("scene too large: {}", scene.summary()))?;
         }
         self.discard_depth_buffer();
+        if damage.is_some() && bounds != whole_target {
+            self.redrawn.extend(regions.iter().copied().map(rect));
+        }
         Ok(())
     }
 
@@ -1587,8 +1604,6 @@ impl D3D11Renderer {
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let desc = unsafe { devices.adapter.GetDesc1() }?;
-        let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
-            || crate::directx_devices::is_basic_render_driver(desc.VendorId, desc.DeviceId);
         let device_name = String::from_utf16_lossy(&desc.Description)
             .trim_matches(char::from(0))
             .to_string();
@@ -1612,7 +1627,7 @@ impl D3D11Renderer {
             .log_err()
             .unwrap_or("Unknown Driver".to_string());
         Ok(GpuSpecs {
-            is_software_emulated,
+            is_software_emulated: devices.is_software,
             device_name,
             driver_name,
             driver_info: driver_version,

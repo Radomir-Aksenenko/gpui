@@ -203,6 +203,9 @@ pub enum EffectBinding {
     /// The frame as the previous steps left it, at its own size. Only the pixels inside the effect's bounds are
     /// defined.
     Frame,
+    /// Like [`Self::Frame`], for a step that draws to the frame and loads no pixel but the one that it draws.
+    /// When a part of the frame changes, only that part of the effect is drawn again.
+    FramePixel,
     /// All mip levels of one of the effect's textures.
     Texture(usize),
     /// One mip level of one of the effect's textures.
@@ -335,7 +338,16 @@ impl EffectStep {
     pub fn reads_frame(&self) -> bool {
         self.bindings()
             .iter()
-            .any(|binding| matches!(binding, EffectBinding::Frame))
+            .any(|binding| matches!(binding, EffectBinding::Frame | EffectBinding::FramePixel))
+    }
+
+    /// Whether a changed pixel of the frame can change others that the step draws.
+    pub fn reads_around(&self) -> bool {
+        self.bindings().iter().any(|binding| match binding {
+            EffectBinding::Frame => true,
+            EffectBinding::FramePixel => self.target() != EffectTarget::Frame,
+            _ => false,
+        })
     }
 }
 
@@ -436,7 +448,7 @@ impl EffectBinding {
     fn hash_content(&self, hasher: &mut impl Hasher) {
         std::mem::discriminant(self).hash(hasher);
         match self {
-            Self::Frame | Self::LinearSampler | Self::Target => {}
+            Self::Frame | Self::FramePixel | Self::LinearSampler | Self::Target => {}
             Self::Texture(index) => index.hash(hasher),
             Self::TextureMip(index, mip) => (index, mip).hash(hasher),
             Self::Image(image) => Rc::as_ptr(image).hash(hasher),
@@ -480,6 +492,7 @@ impl EffectImages {
                     .filter_map(|binding| match binding {
                         EffectBinding::Image(image) => Some(Rc::downgrade(image)),
                         EffectBinding::Frame
+                        | EffectBinding::FramePixel
                         | EffectBinding::Texture(_)
                         | EffectBinding::TextureMip(..)
                         | EffectBinding::LinearSampler
@@ -726,6 +739,19 @@ pub mod test_effects {
             bounds: pixels(x, y, width, height),
             textures: Vec::new(),
             steps: vec![draw_over(INVERT, area, frame_size, EffectBinding::Frame)],
+        }
+    }
+
+    /// Like [`inversion`], but promises to read only the pixels that it draws.
+    pub fn pixel_inversion(area: [f32; 4], frame_size: [u32; 2]) -> BackdropEffect {
+        BackdropEffect {
+            steps: vec![draw_over(
+                INVERT,
+                area,
+                frame_size,
+                EffectBinding::FramePixel,
+            )],
+            ..inversion(area, frame_size)
         }
     }
 

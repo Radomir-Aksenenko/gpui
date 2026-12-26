@@ -614,7 +614,7 @@ impl WindowsWindowInner {
     /// covered by other windows, so that case reports `Visible`, but [`cover`]
     /// makes frames rare then.
     fn visibility(&self) -> WindowVisibility {
-        if self.resources.registry.display_on() && is_window_presentable(self.hwnd) {
+        if self.resources.registry.display_shows_windows() && is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -3697,7 +3697,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_window_gets_no_frames_while_the_display_is_off() -> anyhow::Result<()> {
+    fn a_window_gets_no_frames_while_the_display_is_off_or_locked() -> anyhow::Result<()> {
         use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
         use gpui::{WindowBounds, WindowVisibility};
         use std::rc::Rc;
@@ -3731,20 +3731,31 @@ pub(crate) mod tests {
                 };
                 anyhow::ensure!(visibility(cx).await? == WindowVisibility::Visible);
 
-                for on in [PowerMonitorOn, PowerMonitorDim] {
-                    platform.broadcast_display_status_for_test(PowerMonitorOff);
+                let set_display = |status| platform.broadcast_display_status_for_test(status);
+                let lock = |locked| platform.notify_session_lock_for_test(locked);
+                let changes: [(&str, &dyn Fn(), &dyn Fn()); 3] = [
+                    ("on", &|| set_display(PowerMonitorOff), &|| {
+                        set_display(PowerMonitorOn)
+                    }),
+                    ("dimmed", &|| set_display(PowerMonitorOff), &|| {
+                        set_display(PowerMonitorDim)
+                    }),
+                    ("unlocked", &|| lock(true), &|| lock(false)),
+                ];
+                for (shown, hide, show) in changes {
+                    hide();
                     handle.update(cx, |_, window, _| window.refresh())?;
                     anyhow::ensure!(
                         !request_frames(&vsync, &worker) && !is_invalidated(hwnd),
-                        "a frame was requested while the display is off"
+                        "a frame was requested before the display was {shown}"
                     );
                     anyhow::ensure!(visibility(cx).await? == WindowVisibility::Hidden);
 
-                    let woken = worker.woken_by(|| platform.broadcast_display_status_for_test(on));
-                    anyhow::ensure!(woken, "display status {on:?} did not wake vsync");
+                    let woken = worker.woken_by(show);
+                    anyhow::ensure!(woken, "a display that is {shown} did not wake vsync");
                     anyhow::ensure!(
                         request_frames(&vsync, &worker) && is_invalidated(hwnd),
-                        "no frame was requested after display status {on:?}"
+                        "no frame was requested after the display was {shown}"
                     );
                     anyhow::ensure!(visibility(cx).await? == WindowVisibility::Visible);
                     serve_vsync_until_idle(&vsync, &worker, hwnd)?;

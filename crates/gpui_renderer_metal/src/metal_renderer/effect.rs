@@ -993,7 +993,7 @@ impl Effects {
     ) -> Result<Resource<'a>> {
         let texture = |index: usize| textures.get(index).context("no such effect texture");
         let resource = match binding {
-            EffectBinding::Frame => {
+            EffectBinding::Frame | EffectBinding::FramePixel => {
                 Resource::Texture(snapshot.context("the frame isn't available")?.clone())
             }
             EffectBinding::Texture(index) => Resource::Texture(texture(*index)?.clone()),
@@ -1327,6 +1327,7 @@ fn validate(
                     anyhow::ensure!(!values.is_empty(), "an empty buffer can't be bound")
                 }
                 EffectBinding::Frame
+                | EffectBinding::FramePixel
                 | EffectBinding::Image(_)
                 | EffectBinding::LinearSampler
                 | EffectBinding::Target => {}

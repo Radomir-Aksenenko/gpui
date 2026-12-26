@@ -47,6 +47,7 @@ impl WindowRegistry {
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
                 display_on: AtomicBool::new(true),
+                session_locked: AtomicBool::new(false),
                 validation_number,
                 refresh_dirty,
             }),
@@ -232,10 +233,14 @@ impl WindowRegistry {
         }
     }
 
-    /// Whether the display of this session is on. Until Windows reports its
-    /// state, it counts as on.
-    pub(crate) fn display_on(&self) -> bool {
-        self.vsync.display_on.load(Ordering::Acquire)
+    /// Whether the display of this session is on and shows more than the lock screen. Until
+    /// Windows reports otherwise, it does.
+    pub(crate) fn display_shows_windows(&self) -> bool {
+        self.vsync.display_shows_windows()
+    }
+
+    pub(crate) fn set_session_locked(&self, locked: bool) {
+        self.vsync.session_locked.store(locked, Ordering::Release);
     }
 
     pub(crate) fn set_display_on(&self, on: bool) {
@@ -296,6 +301,7 @@ fn windows_from_top(thread: Option<u32>) -> Option<Vec<HWND>> {
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     display_on: AtomicBool,
+    session_locked: AtomicBool,
     validation_number: usize,
     refresh_dirty: Arc<AtomicBool>,
 }
@@ -341,6 +347,10 @@ impl VsyncWindows {
         })
     }
 
+    fn display_shows_windows(&self) -> bool {
+        self.display_on.load(Ordering::Acquire) && !self.session_locked.load(Ordering::Acquire)
+    }
+
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
@@ -356,12 +366,12 @@ impl VsyncWindows {
         let now = signal_at.unwrap_or_else(gpui_scheduler::Instant::now);
         let mut needs_vsync = false;
         let mut frame_waits = false;
-        // The compositor keeps its pace while the display is off, so nothing
+        // The compositor keeps its pace while the display is off or locked, so nothing
         // else would stop the frames that no one can see.
-        let display_on = self.display_on.load(Ordering::Acquire);
+        let display_shows_windows = self.display_shows_windows();
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let shown = display_on && is_shown_and_not_minimized(hwnd);
+            let shown = display_shows_windows && is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {

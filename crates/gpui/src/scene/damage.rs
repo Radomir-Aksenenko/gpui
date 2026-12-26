@@ -10,9 +10,11 @@ use smallvec::SmallVec;
 use super::painted_frame::has_outside_content;
 use crate::{
     AtlasChanges, AtlasTextureId, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, Edges,
-    Hsla, MonochromeSprite, PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels,
-    Scene, Shadow, Size, SubpixelSprite, TileId, TransformationMatrix, Underline,
-    effect::EffectImages, point, size,
+    EffectStep, EffectTarget, Hsla, MonochromeSprite, PaintCustom, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, TileId,
+    TransformationMatrix, Underline,
+    effect::{EffectImages, effect_scissor},
+    point, size,
 };
 
 /// A rectangle of the render target, in whole device pixels.
@@ -129,6 +131,18 @@ fn ceil(value: f32) -> i32 {
     whole.saturating_add(i32::from((whole as f32) < value))
 }
 
+/// From the x, y, width and height that [`effect_scissor`] returns.
+impl From<[u32; 4]> for DamageRegion {
+    fn from([x, y, width, height]: [u32; 4]) -> Self {
+        Self {
+            left: x as i32,
+            top: y as i32,
+            right: (x + width) as i32,
+            bottom: (y + height) as i32,
+        }
+    }
+}
+
 impl From<DamageRegion> for Bounds<DevicePixels> {
     fn from(region: DamageRegion) -> Self {
         Self::from_corners(
@@ -155,6 +169,24 @@ pub struct Damage {
 }
 
 impl Damage {
+    /// Grows the damage to what [`cover_effects`] adds. Its sparse regions don't overlap, and the bounds alone are
+    /// left if `sparse` is false or drawing the regions saves too little.
+    pub fn over_effects(&self, scene: &Scene, size: [u32; 2], sparse: bool) -> Self {
+        let mut covered = Self::default();
+        let regions = cover_effects(scene, self.separate_regions(), size);
+        for (slot, region) in covered.regions.iter_mut().zip(&regions) {
+            *slot = *region;
+            covered.bounds = covered.bounds.union(*region);
+        }
+        covered.count = regions.len();
+        if !sparse || covered.sparse_regions().is_none() {
+            let whole = cover_effects(scene, [self.bounds], size);
+            covered.count = 0;
+            covered.bounds = whole.first().copied().unwrap_or_default();
+        }
+        covered
+    }
+
     fn add(&mut self, region: DamageRegion) {
         if region.is_empty() {
             return;
@@ -253,6 +285,61 @@ impl Damage {
         }
         separate
     }
+}
+
+/// Joins `regions` until none overlap and each contains the bounds of every effect that it touches and that reads
+/// the frame around the pixels that it draws. `size` is the frame's.
+///
+/// Such an effect needs the pixels below it again, not the ones that it left there in the last frame, and may change
+/// everything that it draws. Of any other effect a part will do. If it fills textures first, the regions that it
+/// draws in are joined too, so that it fills them once.
+pub fn cover_effects(
+    scene: &Scene,
+    regions: impl IntoIterator<Item = DamageRegion>,
+    [width, height]: [u32; 2],
+) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+    let mut reads = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
+    let mut fills = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
+    for placed in scene.customs.iter().filter_map(PaintCustom::effect) {
+        let bounds = placed.effect.bounds;
+        let Some(drawn) = effect_scissor(bounds, Some(&placed.clip), width, height) else {
+            continue;
+        };
+        let steps = &placed.effect.steps;
+        if steps.iter().any(EffectStep::reads_around) {
+            reads.extend(effect_scissor(bounds, None, width, height).map(DamageRegion::from));
+        } else if steps
+            .iter()
+            .any(|step| step.target() != EffectTarget::Frame)
+        {
+            fills.push(drawn.into());
+        }
+    }
+    let intersects =
+        |first: &DamageRegion, second: &DamageRegion| !first.intersect(*second).is_empty();
+    let mut covered = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
+    for mut region in regions {
+        loop {
+            // A region that grew can reach what it missed before.
+            if let Some(read) = reads
+                .iter()
+                .find(|read| intersects(&region, read) && region.union(**read) != region)
+            {
+                region = region.union(*read);
+            } else if let Some(at) = covered.iter().position(|other| {
+                intersects(other, &region)
+                    || fills
+                        .iter()
+                        .any(|fill| intersects(fill, other) && intersects(fill, &region))
+            }) {
+                region = region.union(covered.swap_remove(at));
+            } else {
+                break;
+            }
+        }
+        covered.push(region);
+    }
+    covered
 }
 
 /// What every pixel of a frame depends on besides its scene.
@@ -1185,6 +1272,47 @@ mod tests {
         height: 100,
         clear_color: [0.0; 4],
     };
+
+    #[test]
+    fn only_effects_that_read_around_grow_the_damage() {
+        let corner = |left, top| DamageRegion {
+            left,
+            top,
+            right: left + 8,
+            bottom: top + 8,
+        };
+        let changes = [corner(4, 4), corner(88, 88)];
+        let mut damage = Damage::default();
+        for region in changes {
+            damage.add(region);
+        }
+        let covered = |effect, sparse| {
+            let mut scene = Scene::default();
+            let mask = ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(100.0), ScaledPixels(100.0)),
+                ),
+            };
+            scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), mask));
+            scene.finish();
+            damage.over_effects(&scene, [TARGET.width, TARGET.height], sparse)
+        };
+        let whole = [0.0, 0.0, 100.0, 100.0];
+        let by_pixel = covered(test_effects::pixel_inversion(whole, [100, 100]), true);
+        assert_eq!(by_pixel.sparse_regions(), Some(&changes[..]));
+        assert_eq!(by_pixel.bounds, damage.bounds);
+
+        let joined = covered(test_effects::pixel_inversion(whole, [100, 100]), false);
+        assert_eq!(
+            (joined.sparse_regions(), joined.bounds),
+            (None, damage.bounds)
+        );
+
+        let around = covered(test_effects::mirror(whole, [100, 100]), true);
+        assert_eq!(around.sparse_regions(), None);
+        assert_eq!(around.bounds.area(), 100 * 100);
+    }
 
     #[test]
     fn tile_filter_matches_individual_queries() {

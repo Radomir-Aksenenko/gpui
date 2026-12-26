@@ -363,8 +363,9 @@ pub use scene::{
     GroupTargetFrame, GroupTargetPool, HitboxId, MAX_DAMAGE_REGIONS, MonochromeSprite,
     NativeViewId, PaddedBool32, PaintCustom, PaintNativeView, PaintSurface, PaintedFrame,
     PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
-    SpriteAnimationId, SubpixelSprite, Underline, clamp_scissor_bounds, damage_intersects_clipped,
-    for_each_visible_run, group_target_extent, quad_depth, quad_depth_scale,
+    SpriteAnimationId, SubpixelSprite, Underline, clamp_scissor_bounds, cover_effects,
+    damage_intersects_clipped, for_each_visible_run, group_target_extent, quad_depth,
+    quad_depth_scale,
 };
 #[doc(hidden)]
 pub use scene::{

@@ -31,6 +31,10 @@ use windows::{
             Com::*,
             Ole::*,
             Power::*,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
             SystemInformation::*,
             SystemServices::{
                 GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS, MONITOR_DISPLAY_STATE,
@@ -94,6 +98,7 @@ pub struct WindowsPlatform {
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     display_status_notification: RefCell<Option<HPOWERNOTIFY>>,
+    watches_session_lock: Cell<bool>,
     disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -333,6 +338,7 @@ impl WindowsPlatform {
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             display_status_notification: RefCell::new(None),
+            watches_session_lock: Cell::new(false),
             disable_direct_composition: is_direct_composition_disabled(),
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
@@ -467,6 +473,7 @@ impl WindowsPlatform {
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
         self.watch_display_status();
+        self.watch_session_lock();
         Ok(())
     }
 
@@ -484,6 +491,35 @@ impl WindowsPlatform {
                 )
                 .log_err()
             };
+        }
+    }
+
+    fn watch_session_lock(&self) {
+        if !self.watches_session_lock.get() {
+            // SAFETY: The platform window receives the messages until unregistration.
+            let registered =
+                unsafe { WTSRegisterSessionNotification(self.handle, NOTIFY_FOR_THIS_SESSION) };
+            self.watches_session_lock
+                .set(registered.log_err().is_some());
+        }
+    }
+
+    /// Tells the platform window that the session was locked or unlocked, as Windows does.
+    #[cfg(test)]
+    pub(crate) fn notify_session_lock_for_test(&self, locked: bool) {
+        let event = if locked {
+            WTS_SESSION_LOCK
+        } else {
+            WTS_SESSION_UNLOCK
+        };
+        // SAFETY: The message carries no pointers.
+        unsafe {
+            SendMessageW(
+                self.handle,
+                WM_WTSSESSION_CHANGE,
+                Some(WPARAM(event as usize)),
+                None,
+            );
         }
     }
 
@@ -1348,6 +1384,7 @@ impl WindowsPlatformInner {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
+            WM_WTSSESSION_CHANGE => self.handle_session_change(wparam.0 as u32),
             WM_DISPLAYCHANGE => {
                 self.mark_vsync_refresh();
                 self.handle_display_change()
@@ -1609,6 +1646,15 @@ impl WindowsPlatformInner {
             }));
     }
 
+    /// The lock screen hides every window of the session.
+    fn handle_session_change(&self, event: u32) -> Option<isize> {
+        if matches!(event, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
+            self.windows.set_session_locked(event == WTS_SESSION_LOCK);
+            self.wake_vsync();
+        }
+        Some(0)
+    }
+
     fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let event = wparam.0 as u32;
         if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
@@ -1750,6 +1796,10 @@ impl Drop for WindowsPlatform {
             if let Some(notification) = self.display_status_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterPowerSettingNotification.
                 UnregisterPowerSettingNotification(notification).log_err();
+            }
+            if self.watches_session_lock.get() {
+                // SAFETY: The window was registered and still exists.
+                WTSUnRegisterSessionNotification(self.handle).log_err();
             }
             DestroyWindow(self.handle)
                 .context("Destroying platform window")

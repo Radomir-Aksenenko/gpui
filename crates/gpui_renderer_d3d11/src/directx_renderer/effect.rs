@@ -17,24 +17,21 @@ use gpui::{
     EffectTexture, EffectTexturePool, PaintCustom, PlacedEffect, ScaledPixels, Scene,
     effect_scissor,
 };
-use windows::Win32::{
-    Foundation::RECT,
-    Graphics::{
-        Direct3D::{
-            D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            D3D11_SRV_DIMENSION_BUFFEREX, D3D11_SRV_DIMENSION_TEXTURE2D,
-        },
-        Direct3D11::*,
-        Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
-            DXGI_SAMPLE_DESC,
-        },
+use windows::Win32::Graphics::{
+    Direct3D::{
+        D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D11_SRV_DIMENSION_BUFFEREX,
+        D3D11_SRV_DIMENSION_TEXTURE2D,
+    },
+    Direct3D11::*,
+    Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+        DXGI_SAMPLE_DESC,
     },
 };
 
 use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
-use super::update_buffer;
+use super::{rect, update_buffer};
 
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
@@ -129,8 +126,8 @@ pub(super) struct Frame<'a> {
     /// Whether the window shows the last frame until this one is presented.
     pub(super) shows_last: bool,
     pub(super) size: [u32; 2],
-    /// The part of the frame to redraw.
-    pub(super) region: DamageRegion,
+    /// The parts of the frame to redraw, which don't overlap.
+    pub(super) regions: &'a [DamageRegion],
 }
 
 /// What a step's bindings can refer to.
@@ -149,43 +146,6 @@ enum Resource {
     Storage(Option<ID3D11ShaderResourceView>),
 }
 
-/// Joins `region` with the bounds of every effect that it touches and that reads the frame.
-///
-/// Such an effect needs the pixels below it again, not the ones that it left there in the last frame, and may change
-/// everything that it draws. One that doesn't read the frame draws each pixel on its own, so any part of it will do.
-pub(super) fn cover_reads(
-    scene: &Scene,
-    mut region: DamageRegion,
-    [width, height]: [u32; 2],
-) -> DamageRegion {
-    let reads: Vec<DamageRegion> = scene
-        .customs
-        .iter()
-        .filter_map(PaintCustom::effect)
-        .filter(|placed| placed.effect.steps.iter().any(EffectStep::reads_frame))
-        .filter(|placed| drawn_area(placed, [width, height]).is_some())
-        .filter_map(|placed| effect_scissor(placed.effect.bounds, None, width, height))
-        .map(device_region)
-        .collect();
-    loop {
-        let before = region;
-        for read in &reads {
-            if !region.intersect(*read).is_empty() {
-                region = DamageRegion {
-                    left: region.left.min(read.left),
-                    top: region.top.min(read.top),
-                    right: region.right.max(read.right),
-                    bottom: region.bottom.max(read.bottom),
-                };
-            }
-        }
-        // A region that grew can reach what it missed before.
-        if region == before {
-            return region;
-        }
-    }
-}
-
 /// Whether `effect` writes or reads a kept image.
 fn uses_kept_image(effect: &BackdropEffect) -> bool {
     effect
@@ -199,21 +159,16 @@ fn uses_kept_image(effect: &BackdropEffect) -> bool {
 }
 
 fn drawn_area(placed: &PlacedEffect, [width, height]: [u32; 2]) -> Option<DamageRegion> {
-    effect_scissor(placed.effect.bounds, Some(&placed.clip), width, height).map(device_region)
+    effect_scissor(placed.effect.bounds, Some(&placed.clip), width, height).map(DamageRegion::from)
 }
 
-/// Whether the effect may draw in `region`.
-fn draws_in(placed: &PlacedEffect, size: [u32; 2], region: DamageRegion) -> bool {
-    drawn_area(placed, size).is_some_and(|area| !area.intersect(region).is_empty())
-}
-
-fn device_region([x, y, width, height]: [u32; 4]) -> DamageRegion {
-    DamageRegion {
-        left: x as i32,
-        top: y as i32,
-        right: (x + width) as i32,
-        bottom: (y + height) as i32,
-    }
+/// Whether the effect may draw in one of `regions`.
+fn draws_in(placed: &PlacedEffect, size: [u32; 2], regions: &[DamageRegion]) -> bool {
+    drawn_area(placed, size).is_some_and(|area| {
+        regions
+            .iter()
+            .any(|region| !area.intersect(*region).is_empty())
+    })
 }
 
 impl Effects {
@@ -362,7 +317,7 @@ impl Effects {
             // A kept image joins the effects around a group. A frame with only some of them shows a hole, or the
             // group without its mask or opacity.
             lacks_part_of_group |= !ready && uses_kept_image(effect);
-            let runs_now = ready && draws_in(placed, frame.size, frame.region);
+            let runs_now = ready && draws_in(placed, frame.size, frame.regions);
             reads_frame |= runs_now && effect.steps.iter().any(EffectStep::reads_frame);
             runs.push(runs_now);
         }
@@ -604,12 +559,12 @@ impl Effects {
                 } => {
                     let area = area.context("a draw to the frame needs an area")?;
                     let [width, height] = frame.size;
-                    let scissor = effect_scissor(area, Some(&placed.clip), width, height)
-                        .map(|area| device_region(area).intersect(frame.region))
-                        .filter(|area| !area.is_empty());
-                    if let Some(scissor) = scissor {
+                    let scissors = effect_scissor(area, Some(&placed.clip), width, height)
+                        .map(|drawn| parts(frame.regions, drawn.into()))
+                        .unwrap_or_default();
+                    if !scissors.is_empty() {
                         self.draw(
-                            device, context, step, &sources, frame.view, frame.size, scissor,
+                            device, context, step, &sources, frame.view, frame.size, &scissors,
                         )?;
                         stale = Some(stale.map_or(area, |stale| stale.union(&area)));
                     }
@@ -805,10 +760,15 @@ impl Effects {
             }
         };
         match whole {
-            Some(scissor) => {
-                let scissor = device_region(scissor);
-                self.draw(device, context, step, sources, view, size, scissor)
-            }
+            Some(scissor) => self.draw(
+                device,
+                context,
+                step,
+                sources,
+                view,
+                size,
+                &[scissor.into()],
+            ),
             None => Ok(()),
         }
     }
@@ -822,7 +782,7 @@ impl Effects {
         sources: &Sources<'_>,
         target: &Option<ID3D11RenderTargetView>,
         [width, height]: [u32; 2],
-        scissor: DamageRegion,
+        scissors: &[DamageRegion],
     ) -> Result<()> {
         let EffectStep::Draw {
             blend, vertices, ..
@@ -851,12 +811,6 @@ impl Effects {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let scissor = RECT {
-            left: scissor.left,
-            top: scissor.top,
-            right: scissor.right,
-            bottom: scissor.bottom,
-        };
         // SAFETY: everything belongs to this device, and the slices outlive the calls.
         unsafe {
             // Without a depth buffer the depth test passes everywhere.
@@ -864,7 +818,6 @@ impl Effects {
             context.OMSetBlendState(blend, None, u32::MAX);
             context.OMSetDepthStencilState(None, 0);
             context.RSSetViewports(Some(&[viewport]));
-            context.RSSetScissorRects(Some(&[scissor]));
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             context.VSSetShader(&vertex, None);
             context.PSSetShader(&fragment, None);
@@ -891,7 +844,10 @@ impl Effects {
                     Resource::Target(_) => {}
                 }
             }
-            context.Draw(vertices.len() as u32, vertices.start);
+            for scissor in scissors {
+                context.RSSetScissorRects(Some(&[rect(*scissor)]));
+                context.Draw(vertices.len() as u32, vertices.start);
+            }
             let unbound = vec![None; resources.len()];
             context.VSSetShaderResources(0, Some(&unbound));
             context.PSSetShaderResources(0, Some(&unbound));
@@ -928,7 +884,7 @@ impl Effects {
                 .context("no such effect texture")
         };
         Ok(match binding {
-            EffectBinding::Frame => {
+            EffectBinding::Frame | EffectBinding::FramePixel => {
                 let snapshot = sources.snapshot.context("the frame isn't available")?;
                 Resource::Texture(snapshot.whole.clone())
             }
@@ -1306,7 +1262,7 @@ fn check_step(
                 matches!(step, EffectStep::Compute { .. }),
                 "only a compute step's target is a storage texture"
             ),
-            EffectBinding::Frame | EffectBinding::Image(_) => {}
+            EffectBinding::Frame | EffectBinding::FramePixel | EffectBinding::Image(_) => {}
         }
     }
     let format = match step.target() {
@@ -1361,6 +1317,13 @@ fn check_step(
     Ok(())
 }
 
+/// The parts of `regions` inside `area`.
+fn parts(regions: &[DamageRegion], area: DamageRegion) -> Vec<DamageRegion> {
+    let parts = regions.iter().map(|region| region.intersect(area));
+    parts.filter(|part| !part.is_empty()).collect()
+}
+
+/// Copies what is redrawn of `area`. No other part of the snapshot is read.
 fn copy_area(
     context: &ID3D11DeviceContext,
     frame: &Frame<'_>,
@@ -1368,20 +1331,33 @@ fn copy_area(
     area: Bounds<ScaledPixels>,
 ) {
     let [width, height] = frame.size;
-    let Some([x, y, width, height]) = effect_scissor(area, None, width, height) else {
+    let Some(area) = effect_scissor(area, None, width, height) else {
         return;
     };
-    let source = D3D11_BOX {
-        left: x,
-        top: y,
-        front: 0,
-        right: x + width,
-        bottom: y + height,
-        back: 1,
-    };
-    // SAFETY: the area lies within both textures, which have the same size and format.
-    unsafe {
-        context.CopySubresourceRegion(snapshot, 0, x, y, 0, frame.texture, 0, Some(&source));
+    for part in parts(frame.regions, area.into()) {
+        let [left, top, right, bottom] =
+            [part.left, part.top, part.right, part.bottom].map(|edge| edge as u32);
+        let source = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        };
+        // SAFETY: the area lies within both textures, which have the same size and format.
+        unsafe {
+            context.CopySubresourceRegion(
+                snapshot,
+                0,
+                left,
+                top,
+                0,
+                frame.texture,
+                0,
+                Some(&source),
+            );
+        }
     }
 }
 
@@ -1872,6 +1848,41 @@ mod tests {
         renderer.render_region(&blue, CLEAR, Some(&damage))?;
         assert_eq!(renderer.effects.runs(), 3);
         assert!(damaged == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn distant_changes_below_a_pixel_effect_leave_the_gap_alone() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let scene = |corners, gap| {
+            let mut scene = Scene::default();
+            fill(&mut scene, bounds(0., 0., 64., 64.), gpui::white());
+            fill(&mut scene, bounds(4., 4., 4., 4.), corners);
+            fill(&mut scene, bounds(28., 28., 8., 8.), gap);
+            fill(&mut scene, bounds(56., 56., 4., 4.), corners);
+            let whole = [0., 0., 64., 64.];
+            paint(&mut scene, test_effects::pixel_inversion(whole, SIZE), 64.);
+            scene.finish();
+            scene
+        };
+        let mut changes = gpui::FrameDamage::default();
+        let mut advance = |scene: &Scene| {
+            let target = gpui::FrameTarget {
+                width: 64,
+                height: 64,
+                clear_color: CLEAR,
+            };
+            changes.advance(scene, &gpui::AtlasChanges::default(), target, 1)
+        };
+        let first = scene(gpui::red(), gpui::green());
+        advance(&first);
+        let damage = advance(&scene(gpui::blue(), gpui::green()));
+        assert!(damage.sparse_regions().is_some());
+        // The gap is marked with another color. Drawing it would show it.
+        renderer.render_region(&first, CLEAR, None)?;
+        renderer.render_region(&scene(gpui::blue(), gpui::red()), CLEAR, Some(&damage))?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(partial == render(&mut renderer, &scene(gpui::blue(), gpui::green()))?);
         Ok(())
     }
 

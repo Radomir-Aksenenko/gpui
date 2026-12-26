@@ -15,8 +15,8 @@ use windows::Win32::{
             ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6,
         },
     },
 };
@@ -208,18 +208,24 @@ fn get_device(
     }
 }
 
+/// Whether the processor does the work of an adapter.
+pub(crate) fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || is_basic_render_driver(desc.VendorId, desc.DeviceId)
+}
+
 /// Whether an adapter is the Microsoft Basic Render Driver, which draws on the processor.
 ///
 /// It is the primary adapter where no display driver renders, as in many virtual machines. DXGI
 /// flags it as software only where it has no outputs:
 /// <https://learn.microsoft.com/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi>.
-pub(crate) fn is_basic_render_driver(vendor_id: u32, device_id: u32) -> bool {
+fn is_basic_render_driver(vendor_id: u32, device_id: u32) -> bool {
     (vendor_id, device_id) == (0x1414, 0x8c)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_basic_render_driver;
+    use super::*;
 
     #[test]
     fn only_the_basic_render_driver_is_recognized() {
@@ -227,5 +233,18 @@ mod tests {
         // Another device of Microsoft, and a GPU.
         assert!(!is_basic_render_driver(0x1414, 0x8e));
         assert!(!is_basic_render_driver(0x10de, 0x8c));
+    }
+
+    #[test]
+    fn the_basic_render_driver_draws_on_the_processor_without_the_flag() {
+        let adapter = |vendor, device, flags| DXGI_ADAPTER_DESC1 {
+            VendorId: vendor,
+            DeviceId: device,
+            Flags: flags,
+            ..Default::default()
+        };
+        assert!(is_software_adapter(&adapter(0x1414, 0x8c, 0)));
+        assert!(is_software_adapter(&adapter(0x10de, 0x8c, 2)));
+        assert!(!is_software_adapter(&adapter(0x10de, 0x8c, 0)));
     }
 }

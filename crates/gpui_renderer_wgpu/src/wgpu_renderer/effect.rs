@@ -107,63 +107,21 @@ pub(super) struct Frame<'a> {
     pub scissor: Option<Scissor>,
 }
 
-/// Joins `regions` until none overlap and each contains the bounds of every effect that it touches and that reads the
-/// frame.
-///
-/// Such an effect needs the pixels below it again, not the ones that it left there in the last frame, and may change
-/// everything that it draws. One that doesn't read the frame draws each pixel on its own, so any part of it will do.
-/// If it fills textures first, the regions that it draws in are joined too, so that it fills them once.
+/// [`gpui::cover_effects`] with the regions that this renderer cuts with.
 pub(super) fn cover_reads(
     scene: &Scene,
     regions: &[Bounds<DevicePixels>],
     size: Size<DevicePixels>,
 ) -> SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]> {
-    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
-    let device_bounds = |[x, y, width, height]: [u32; 4]| {
-        let [x, y, width, height] = [x, y, width, height].map(|side| DevicePixels(side as i32));
-        Bounds::new(gpui::point(x, y), gpui::size(width, height))
-    };
-    let mut reads = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
-    let mut fills = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
-    for placed in scene.customs.iter().filter_map(gpui::PaintCustom::effect) {
-        let Some(drawn) = effect_scissor_in(placed, size, None) else {
-            continue;
-        };
-        let steps = &placed.effect.steps;
-        if steps.iter().any(EffectStep::reads_frame) {
-            let area = effect_scissor(placed.effect.bounds, None, width, height);
-            reads.extend(area.map(device_bounds));
-        } else if steps
-            .iter()
-            .any(|step| step.target() != EffectTarget::Frame)
-        {
-            fills.push(device_bounds(drawn));
-        }
-    }
-    let mut covered = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
-    for &region in regions {
-        let mut region = region;
-        loop {
-            // A region that grew can reach what it missed before.
-            if let Some(read) = reads
-                .iter()
-                .find(|read| region.intersects(read) && region.union(read) != region)
-            {
-                region = region.union(read);
-            } else if let Some(at) = covered.iter().position(|other| {
-                other.intersects(&region)
-                    || fills
-                        .iter()
-                        .any(|fill| fill.intersects(other) && fill.intersects(&region))
-            }) {
-                region = region.union(&covered.swap_remove(at));
-            } else {
-                break;
-            }
-        }
-        covered.push(region);
-    }
-    covered
+    let regions = regions.iter().map(|region| gpui::DamageRegion {
+        left: region.left().0,
+        top: region.top().0,
+        right: region.right().0,
+        bottom: region.bottom().0,
+    });
+    let size = [size.width.0 as u32, size.height.0 as u32];
+    let covered = gpui::cover_effects(scene, regions, size);
+    covered.into_iter().map(Bounds::from).collect()
 }
 
 /// The pixels in `scissor` that the effect may draw, or in the whole frame.
@@ -880,7 +838,9 @@ impl Effects {
             .map(|(binding, resource)| {
                 let ty = match resource {
                     // The frame's formats are all filterable.
-                    EffectBinding::Frame => sampled(EffectFormat::Rgba8Unorm),
+                    EffectBinding::Frame | EffectBinding::FramePixel => {
+                        sampled(EffectFormat::Rgba8Unorm)
+                    }
                     EffectBinding::Texture(index) => sampled(format_of(*index)?),
                     EffectBinding::TextureMip(index, mip) => {
                         let description = textures.get(*index).context("no such effect texture")?;
@@ -1242,7 +1202,7 @@ impl Effects {
                 .context("no such effect texture")
         };
         Ok(match binding {
-            EffectBinding::Frame => Resource::Texture(
+            EffectBinding::Frame | EffectBinding::FramePixel => Resource::Texture(
                 sources
                     .frame_input
                     .context("the frame isn't available")?
