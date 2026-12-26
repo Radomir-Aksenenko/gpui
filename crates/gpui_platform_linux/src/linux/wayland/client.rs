@@ -4158,7 +4158,12 @@ impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for Wayl
         _: &QueueHandle<Self>,
     ) {
         let touch_phase = match event {
-            zwp_pointer_gesture_hold_v1::Event::Begin { .. } => TouchPhase::Started,
+            zwp_pointer_gesture_hold_v1::Event::Begin { .. } => {
+                if !this.resume_mouse_focus() {
+                    return;
+                }
+                TouchPhase::Started
+            }
             zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => TouchPhase::Ended,
             zwp_pointer_gesture_hold_v1::Event::End { .. } => TouchPhase::Cancelled,
             _ => return,
@@ -4195,6 +4200,11 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
     ) {
         use gpui::PinchEvent;
 
+        if matches!(event, zwp_pointer_gesture_pinch_v1::Event::Begin { .. })
+            && !this.resume_mouse_focus()
+        {
+            return;
+        }
         this.send_pending_mouse_move();
         let client = this.get_client();
         let mut state = client.borrow_mut();

@@ -527,3 +527,116 @@ fn two_side_buttons_share_one_right_click() {
         matches!(inputs.borrow().as_slice(), [PlatformInput::MouseMove(_),PlatformInput::MouseDown(_),PlatformInput::MouseUp(e),PlatformInput::MouseExited(_)] if e.button==MouseButton::Right)
     );
 }
+
+#[test]
+fn touchpad_hold_and_pinch_resume_the_mouse_after_the_pen_leaves() {
+    use gpui::TouchPhase;
+    use wayland_protocols::wp::pointer_gestures::zv1::client::{
+        zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1,
+    };
+
+    let mut client = connect_with(&[
+        RegistryEvent::Global(6, "zwp_tablet_manager_v2", 1),
+        RegistryEvent::Global(7, "wp_cursor_shape_manager_v1", 1),
+        RegistryEvent::Global(8, "wl_data_device_manager", 3),
+        RegistryEvent::Global(9, "zwp_pointer_gestures_v1", 3),
+    ]);
+    let window = client.open_window();
+    let pointer = enter_mouse(&client, &window);
+    client.send(
+        &pointer,
+        wl_pointer::Event::Motion {
+            time: 10,
+            surface_x: 30.,
+            surface_y: 40.,
+        },
+    );
+    let hold = client.state().hold_gesture.clone().unwrap();
+    let pinch = client.state().pinch_gesture.clone().unwrap();
+    let inputs = record(&window);
+
+    enter(&mut client, &window);
+    frame(&mut client, tool::EVT_PROXIMITY_OUT_OPCODE, &[], 101);
+    assert!(!window.is_hovered());
+    inputs.borrow_mut().clear();
+
+    client.send(
+        &hold,
+        zwp_pointer_gesture_hold_v1::Event::Begin {
+            serial: 30,
+            time: 110,
+            surface: window.0.surface(),
+            fingers: 2,
+        },
+    );
+    client.send(
+        &hold,
+        zwp_pointer_gesture_hold_v1::Event::End {
+            serial: 31,
+            time: 115,
+            cancelled: 0,
+        },
+    );
+    assert!(window.is_hovered());
+    assert!(matches!(
+        inputs.borrow().as_slice(),
+        [
+            PlatformInput::MouseMove(moved),
+            PlatformInput::Scroll(started),
+            PlatformInput::Scroll(ended),
+        ] if moved.position == point(px(30.), px(40.))
+            && started.position == point(px(30.), px(40.))
+            && started.touch_phase == TouchPhase::Started
+            && ended.position == point(px(30.), px(40.))
+            && ended.touch_phase == TouchPhase::Ended
+    ));
+
+    enter(&mut client, &window);
+    frame(&mut client, tool::EVT_PROXIMITY_OUT_OPCODE, &[], 120);
+    assert!(!window.is_hovered());
+    inputs.borrow_mut().clear();
+
+    client.send(
+        &pinch,
+        zwp_pointer_gesture_pinch_v1::Event::Begin {
+            serial: 32,
+            time: 125,
+            surface: window.0.surface(),
+            fingers: 2,
+        },
+    );
+    client.send(
+        &pinch,
+        zwp_pointer_gesture_pinch_v1::Event::Update {
+            time: 130,
+            dx: 0.,
+            dy: 0.,
+            scale: 1.5,
+            rotation: 0.,
+        },
+    );
+    client.send(
+        &pinch,
+        zwp_pointer_gesture_pinch_v1::Event::End {
+            serial: 33,
+            time: 135,
+            cancelled: 0,
+        },
+    );
+    assert!(window.is_hovered());
+    assert!(matches!(
+        inputs.borrow().as_slice(),
+        [
+            PlatformInput::MouseMove(moved),
+            PlatformInput::Pinch(started),
+            PlatformInput::Pinch(updated),
+            PlatformInput::Pinch(ended),
+        ] if moved.position == point(px(30.), px(40.))
+            && started.position == point(px(30.), px(40.))
+            && started.phase == TouchPhase::Started
+            && updated.position == point(px(30.), px(40.))
+            && updated.phase == TouchPhase::Moved
+            && ended.position == point(px(30.), px(40.))
+            && ended.phase == TouchPhase::Ended
+    ));
+}

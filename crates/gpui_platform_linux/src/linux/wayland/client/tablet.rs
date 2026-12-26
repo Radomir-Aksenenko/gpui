@@ -84,7 +84,6 @@ impl WaylandClientStatePtr {
     pub(super) fn mouse_event(&mut self, event: Pointer) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let busy = state.click.clicks.held.pressed_button().is_some();
         let tablets = &mut state.tablets;
         if tablets.seat.is_none() {
             drop(state);
@@ -120,31 +119,23 @@ impl WaylandClientStatePtr {
             mouse.position = Some((*surface_x, *surface_y));
         }
         if tablets.resume_mouse {
-            if busy
-                || !matches!(
-                    event,
-                    Pointer::Motion { .. }
-                        | Pointer::Button {
-                            state: WEnum::Value(ButtonState::Pressed),
-                            ..
-                        }
-                        | Pointer::AxisSource { .. }
-                        | Pointer::AxisDiscrete { .. }
-                        | Pointer::AxisValue120 { .. }
-                        | Pointer::Axis { .. }
-                )
-            {
+            if !matches!(
+                event,
+                Pointer::Motion { .. }
+                    | Pointer::Button {
+                        state: WEnum::Value(ButtonState::Pressed),
+                        ..
+                    }
+                    | Pointer::AxisSource { .. }
+                    | Pointer::AxisDiscrete { .. }
+                    | Pointer::AxisValue120 { .. }
+                    | Pointer::Axis { .. }
+            ) {
                 return;
             }
-            tablets.resume_mouse = false;
-            let enter = tablets.mouse.as_ref().and_then(Focus::enter);
-            let active = tablets.active.clone();
             drop(state);
-            if let Some(tool) = active {
-                self.leave_pen(&tool);
-            }
-            if let Some(enter) = enter {
-                self.pointer_event(enter);
+            if !self.resume_mouse_focus() {
+                return;
             }
         } else if tablets.active.is_some() {
             return;
@@ -152,6 +143,32 @@ impl WaylandClientStatePtr {
             drop(state);
         }
         self.pointer_event(event);
+    }
+
+    pub(super) fn resume_mouse_focus(&mut self) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.tablets.seat.is_none() {
+            return true;
+        }
+        if state.tablets.resume_mouse {
+            if state.click.clicks.held.pressed_button().is_some() {
+                return false;
+            }
+            state.tablets.resume_mouse = false;
+            let enter = state.tablets.mouse.as_ref().and_then(Focus::enter);
+            let active = state.tablets.active.clone();
+            drop(state);
+            if let Some(tool) = active {
+                self.leave_pen(&tool);
+            }
+            if let Some(enter) = enter {
+                self.pointer_event(enter);
+            }
+            true
+        } else {
+            state.tablets.active.is_none()
+        }
     }
 
     fn finish_pen(&mut self, tool: &Tool) {
